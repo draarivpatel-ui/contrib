@@ -27,13 +27,22 @@ var ErrConfigInvalidOfNegativeMaxClockSkew = errors.New("config invalid: max clo
 // which gokrb5 drops silently — pinning a different principal than written.
 var ErrConfigInvalidOfKeytabPrincipalRealm = errors.New("config invalid: keytab principal must not include a realm")
 
+// ErrConfigInvalidOfRequiredChannelBinding is returned when
+// Config.RequireChannelBinding is set without the ChannelBindings to compare
+// with, which would refuse everyone.
+var ErrConfigInvalidOfRequiredChannelBinding = errors.New("config invalid: requiring a channel binding takes channel bindings to compare with")
+
 // errNilKeytab is returned when a KeytabLookupFunc reports success but yields
 // no keytab. It is internal: callers see ErrLookupKeytabFailed.
 var errNilKeytab = errors.New("keytab lookup returned no keytab")
 
-// ErrSPNEGOHandlerFailed is returned, and passed to Config.OnError, when gokrb5
-// fails inside its handler: a SessionManager New that could not persist, or a panic.
+// ErrSPNEGOHandlerFailed is returned, and passed to Config.OnError, when the
+// middleware fails while authenticating: a SessionManager New that could not
+// persist, whose error it wraps, or a panic.
 //
-// A failed Get does not land here — gokrb5 falls through to full validation.
-// Told apart by the manager's error, else by WWW-Authenticate; never by status.
+// A failed Get does not land here: the request falls through to full validation.
 var ErrSPNEGOHandlerFailed = errors.New("spnego handler reported an internal failure")
+
+// ErrReplayCacheFailed is returned, and passed to Config.OnError, when
+// Config.ReplayCache fails. It wraps the cache's error.
+var ErrReplayCacheFailed = errors.New("replay cache failed")

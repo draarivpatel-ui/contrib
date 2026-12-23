@@ -12,14 +12,17 @@ This middleware provides SPNEGO (Simple and Protected GSSAPI Negotiation Mechani
 
 ## Features
 
-- Kerberos authentication via SPNEGO mechanism
+- Kerberos authentication via SPNEGO mechanism, with mutual authentication when the client asks for it
+- Replay protection, with a pluggable store for services that run as several processes
+- Channel bindings, to refuse tickets relayed from another TLS endpoint
+- Restrictions on client realms and encryption types
 - Flexible keytab lookup system
 - Support for dynamic keytab retrieval from various sources
 - Integration with Fiber context for authenticated identity storage
 - Group-based authorization from Active Directory's PAC, with no extra parsing
 - Optional sessions, so an authenticated client is not revalidated per request
 - Keytab principal, clock skew and host-address controls
-- Success and failure hooks for metrics and audit
+- Hooks for success, rejection and failure, for metrics and audit
 - Configurable logging
 
 ## Version Compatibility
@@ -172,19 +175,21 @@ The detail is logged at error level instead, throttled to one line per 30 second
 
 The status is always `500`: a `*fiber.Error` returned by your own `KeytabLookupFunc` deliberately does not set the response status, since an infrastructure fault reported as, say, `401` would make clients retry credentials against a server that cannot check them.
 
-There are two sentinels, and both reach the `ErrorHandler` and `OnError` the same way, with the same sanitised body:
+There are three sentinels, and all of them reach the `ErrorHandler` and `OnError` the same way, with the same sanitised body:
 
 | Sentinel | Raised when |
 | --- | --- |
 | `ErrLookupKeytabFailed` | `KeytabLookup` returned an error, or no keytab |
-| `ErrSPNEGOHandlerFailed` | gokrb5 stopped short of an authentication outcome — in v8.4.4, a `SessionManager` that could not persist a session |
+| `ErrReplayCacheFailed` | `ReplayCache` returned an error |
+| `ErrSPNEGOHandlerFailed` | `SessionManager` could not persist a session, or something panicked while authenticating |
 
-The returned error still matches them, so an application `ErrorHandler` can tell either from any other 500. Match on both: matching only the first misses every broken-session-store failure.
+The returned error still matches them, and the cause behind them, so an application `ErrorHandler` can tell each from any other 500.
 
 ```go
 app := fiber.New(fiber.Config{
 	ErrorHandler: func(c fiber.Ctx, err error) error {
 		if errors.Is(err, spnego.ErrLookupKeytabFailed) ||
+			errors.Is(err, spnego.ErrReplayCacheFailed) ||
 			errors.Is(err, spnego.ErrSPNEGOHandlerFailed) {
 			alertOnCall()
 		}
@@ -217,29 +222,40 @@ A prefix matching no known type is taken as part of the filename, since a relati
 
 Note that this resolves a *keytab*, not a credential cache. Accepting a SPNEGO ticket requires the service's long-term keys, so a client credential cache (`KRB5CCNAME`) cannot be used to authenticate incoming requests.
 
+### `TLSServerEndPoint(cert *x509.Certificate) ([]byte, error)`
+
+Computes the `tls-server-end-point` channel binding (RFC 5929) of a server's certificate, for `Config.ChannelBindings`. See [Channel bindings](#channel-bindings).
+
 ## Configuration
 
 The `Config` struct supports the following fields:
 
 - `Next`: A `func(fiber.Ctx) bool` that, when it returns true, skips authentication for that request — useful for health probes and CORS preflights (optional)
 - `KeytabLookup`: A function that retrieves the keytab (required, unless `FallbackToSystemKeytab` is set)
-- `Log`: A `*log.Logger` receiving gokrb5's diagnostics (optional, defaults to no logging)
-- `UseFiberLogger`: Send gokrb5's diagnostics to Fiber's default logger when `Log` is nil (optional, defaults to `false`)
+- `Log`: A `*log.Logger` receiving a line for every request whose credentials were accepted or refused (optional, defaults to no logging). See [Logging](#logging).
+- `UseFiberLogger`: Send those lines to Fiber's default logger when `Log` is nil (optional, defaults to `false`)
 - `Unauthorized`: A `func(fiber.Ctx) error` invoked when a presented Kerberos ticket is rejected, in place of SPNEGO's own rejection response (optional)
 - `FallbackToSystemKeytab`: Load the system keytab when `KeytabLookup` is nil, instead of rejecting the configuration (optional, defaults to `false`). The resolved keytab is loaded once during `New`, so a misconfigured host fails at startup rather than on every request.
-- `KeytabPrincipal`: Pin which principal's key decrypts an incoming ticket, out of a keytab holding several (optional, defaults to `""` — gokrb5 infers it from the ticket). See [Restricting the accepted principal](#restricting-the-accepted-principal).
-- `MaxClockSkew`: How far a ticket's issue time may sit from this host's clock (optional, defaults to `0`, which leaves gokrb5's own 5 minutes). A negative value is rejected by `New`.
-- `DisablePACDecoding`: Turn off decoding of Active Directory's PAC (optional, defaults to `false` — the PAC *is* decoded). Decoding is what populates the group SIDs behind `Identity.Authorized`, so only disable it on a service that never inspects groups.
+- `KeytabPrincipal`: Pin which principal's key decrypts an incoming ticket, out of a keytab holding several (optional, defaults to `""` — the ticket names it). See [Restricting the accepted principal](#restricting-the-accepted-principal).
+- `MaxClockSkew`: How far a client's clock may be from this host's (optional, defaults to `0`, for the 5 minutes RFC 4120 recommends). A negative value is rejected by `New`.
+- `DisablePACDecoding`: Leave Active Directory's PAC unread and unverified (optional, defaults to `false` — the PAC *is* decoded). Decoding is what populates the group SIDs behind `Identity.Authorized`, so only disable it on a service that never inspects groups.
 - `RequireHostAddress`: Reject a ticket that carries no host addresses (optional, defaults to `false`)
-- `SessionManager`: A `service.SessionMgr` letting gokrb5 serve later requests from a session instead of revalidating a ticket each time (optional, defaults to `nil`). See [Sessions](#sessions).
+- `AllowedRealms`: The realms whose clients may sign in (optional, defaults to `nil` — no restriction). See [Clients from other realms](#clients-from-other-realms).
+- `TransitedRealms`: Realms that a ticket from another realm may have come through, besides those the domain hierarchy implies (optional, defaults to `nil`). See [Clients from other realms](#clients-from-other-realms).
+- `RequireAES`: Refuse tickets encrypted with RC4 or triple DES, or that carry a session key for them (optional, defaults to `false` — whatever the keytab has a key for)
+- `ChannelBindings`: A `func(fiber.Ctx) [][]byte` returning what a ticket may be bound to (optional, defaults to `nil` — bindings are ignored). See [Channel bindings](#channel-bindings).
+- `RequireChannelBinding`: Refuse tickets that are not bound to one of `ChannelBindings` (optional, defaults to `false`)
+- `ReplayCache`: Where used authenticators are remembered, so that a captured request cannot be sent again (optional, defaults to this process's memory). See [Replay protection](#replay-protection).
+- `SessionManager`: A `service.SessionMgr` that stores the authenticated identity, so that later requests need no ticket (optional, defaults to `nil`). See [Sessions](#sessions).
 - `OnSuccess`: A `func(fiber.Ctx, goidentity.Identity)` called once per authenticated request, before the rest of the chain (optional, defaults to `nil`)
-- `OnError`: A `func(fiber.Ctx, error)` called when the middleware itself fails — a keytab lookup failure, or a failure inside the SPNEGO handler such as a session store that cannot be reached — just before the response (optional, defaults to `nil`)
+- `OnReject`: A `func(fiber.Ctx, error)` called with the reason when a request's credentials are refused, just before the response (optional, defaults to `nil`). See [Observability](#observability).
+- `OnError`: A `func(fiber.Ctx, error)` called when the middleware itself fails — a keytab lookup failure, or a replay cache or session store that cannot be reached — just before the response (optional, defaults to `nil`)
 
 `ConfigDefault` records these defaults if you would rather start from it than from a zero `Config` — the two are equal. `New` applies them by treating a zero field as unset rather than by reading the variable, so copy it; mutating it changes nothing.
 
 ### Group-based authorization
 
-Against Active Directory the middleware gives you more than a username. AD embeds a PAC in the ticket, gokrb5 decodes it by default, and the caller's group SIDs land on the identity — so authorization needs no extra parsing:
+Against Active Directory the middleware gives you more than a username. AD embeds a PAC in the ticket, the middleware verifies and decodes it by default, and the caller's group SIDs land on the identity — so authorization needs no extra parsing:
 
 ```go
 const admins = "S-1-5-21-1004336348-1177238915-682003330-512"
@@ -262,11 +278,13 @@ if creds, ok := identity.(*credentials.Credentials); ok {
 }
 ```
 
-MIT Kerberos does not normally issue a PAC, so on a non-AD realm expect `AuthzAttributes()` to be empty and authorize on the principal name instead.
+The PACs that MIT Kerberos issues by itself contain no groups, so on such a realm expect `AuthzAttributes()` to be empty and authorize on the principal name instead.
+
+Every group makes the ticket longer. Fiber answers a request whose headers exceed `ReadBufferSize`, 8 KB by default, with `431`, so raise it if users in many groups cannot sign in.
 
 ### Restricting the accepted principal
 
-Left unset, gokrb5 infers the decrypting key from the ticket, so a ticket naming **any** principal in the keytab is accepted. That is the right behaviour for one service with one SPN, and the wrong one as soon as a keytab is merged from several: a client entitled to one of them gets into all of them.
+Left unset, the ticket says which key decrypts it, so a ticket naming **any** principal in the keytab is accepted. That is the right behaviour for one service with one SPN, and the wrong one as soon as a keytab is merged from several: a client entitled to one of them gets into all of them.
 
 `KeytabPrincipal` pins the key, so a ticket minted for a different principal fails to decrypt and is refused. Set it whenever the keytab covers more than the service sitting behind it.
 
@@ -277,23 +295,77 @@ authMiddleware, err := spnego.New(spnego.Config{
 })
 ```
 
-Give the principal without a realm. gokrb5 parses this with `types.ParseSPNString`, which drops anything after an `@` without reporting it, so `New` rejects a value containing one rather than letting it look effective.
+Give the principal without a realm. The realm comes from the ticket, and `New` rejects a value containing an `@` rather than letting it look effective.
 
-If you went looking for gokrb5's `service.SName` and wondered why it is not exposed: it has no effect here. In v8.4.4 the SPNEGO accept path runs `service.VerifyAPREQ`, which never reads it — the only reader is `KRB5BasicAuthenticator`, a different flow. Wiring it up would promise a restriction that does nothing.
+### Clients from other realms
+
+If your realm trusts another one, the users of that realm can sign in too. `UserName()` does not tell them apart: `alice` of `PARTNER.COM` and `alice` of `EXAMPLE.COM` are different people. Check `Domain()` along with the name, or list the realms you accept:
+
+```go
+authMiddleware, err := spnego.New(spnego.Config{
+    KeytabLookup:  keytabLookup,
+    AllowedRealms: []string{"EXAMPLE.COM"},
+})
+```
+
+A ticket from another realm lists the realms it came through. RFC 4120 has the service check that list unless the KDC has done so, and Active Directory's KDCs do not. The middleware accepts the realms that lie between the client's and its own in the domain hierarchy, such as `CORP.COM` between `EU.CORP.COM` and `US.CORP.COM`. In a forest of several domain trees, tickets also come through the forest root, which may lie elsewhere. Name it in `TransitedRealms` if that happens to you. The log line and the error given to `OnReject` say which realm was refused.
+
+### Channel bindings
+
+Someone who gets a client to connect to them with a ticket for your service can forward that ticket and sign in as the client. Over TLS, the client can bind the ticket to the certificate it was shown, and `ChannelBindings` returns what to compare that with:
+
+```go
+cert, err := tls.LoadX509KeyPair("cert.pem", "key.pem")
+if err != nil {
+    return err
+}
+binding, err := spnego.TLSServerEndPoint(cert.Leaf)
+if err != nil {
+    return err
+}
+authMiddleware, err := spnego.New(spnego.Config{
+    KeytabLookup:    keytabLookup,
+    ChannelBindings: func(fiber.Ctx) [][]byte { return [][]byte{binding} },
+})
+```
+
+A ticket bound to anything else is refused. So is a ticket without a binding from a client that declares support for them, as Windows does, because that client was not talking to your TLS endpoint. Other clients may leave the binding out unless you set `RequireChannelBinding`. Many never send one, so check yours first.
+
+If your service also listens without TLS, redirect to HTTPS there before this middleware runs. That listener has no certificate to compare with, so a forwarded ticket passes for an honest one, and a session begun there is good over TLS as well. Where people have to sign in without TLS, give that listener a middleware of its own, without `ChannelBindings` and with a separate session store.
+
+Behind a proxy that terminates TLS, clients see the proxy's certificate, so compute the binding from that. While a certificate is being replaced, return the bindings of both.
+
+### Replay protection
+
+With each request a client sends an authenticator, which is good for that request only. The middleware remembers the ones it has seen for as long as they would be valid, in memory that all its instances in a process share.
+
+A restart empties that memory. An authenticator made before the process started may have been used already, so it is refused with `KRB_AP_ERR_SKEW`. This turns a client whose clock is 10 seconds slow away for the first 10 seconds, and also the credentials in a request that caused the process to start, as on platforms that scale to zero. The opposite case stays open: the last requests of a client whose clock is ahead can be sent again after a restart, unless they are kept in a store that outlives the process.
+
+Several processes that answer to one service principal need a store in common, or a request captured on its way to one of them can be sent to another. This applies to replicas behind a load balancer and to Fiber's `Prefork`. `ReplayCache` accepts any store that can add a key only if it is absent, in one atomic step:
+
+```go
+type redisReplays struct{ client *redis.Client }
+
+func (r redisReplays) Add(ctx context.Context, id string, until time.Time) (bool, error) {
+    return r.client.SetNX(ctx, "spnego:replay:"+id, 1, time.Until(until)).Result()
+}
+```
+
+The clocks of the servers that share a store may be up to `MaxClockSkew` apart. If `Add` returns an error, the request is answered with a `500` and `ErrReplayCacheFailed`, since a replay cannot be ruled out.
 
 ### Sessions
 
-`SessionManager` is the largest saving available on an authenticated hot path: gokrb5 establishes a session after the first successful authentication and serves later requests from it, skipping ticket validation entirely.
+With a `SessionManager`, a client authenticates once. The middleware stores the identity, and later requests of the session need neither a ticket nor a challenge. What this saves is mostly the client's work and the round trips: the server remembers the tickets it has opened, so accepting one again is cheap already.
 
-It also changes the trust model. The session becomes a credential in its own right, so whatever your implementation stores must be unguessable, bound to the client, and expired deliberately — a predictable session identifier is a full authentication bypass. The middleware forwards the request's cookies to gokrb5 only when this is set.
+It also changes the trust model. The session becomes a credential in its own right, so its identifier must be unguessable, bound to the client, and expired deliberately — a predictable session identifier is a full authentication bypass. The middleware ignores a session once the ticket that began it would have expired, or when its realm is not in `AllowedRealms`.
 
-What the manager writes is replayed selectively. **Headers** — `Set-Cookie` included — reach the Fiber response on any request that gets to an authentication outcome, meaning one that authenticates as well as one that gets a challenge or a refusal. The **body and status do not**, ever: they belong to the handler the request is being authenticated for, and are overwritten by it. Report through headers, or through your own logger. On a request that instead fails inside the handler, all three are dropped, so a cookie written just before the failure never advertises a session that was not stored.
+What the manager writes is replayed selectively. **Headers** — `Set-Cookie` included — reach the Fiber response once `New` has stored the session. The **body and status do not**, ever: they belong to the handler the request is being authenticated for. When `New` fails, the headers are dropped too, so a cookie never advertises a session that was not stored.
 
-The request handed to your manager is built by this middleware rather than by `net/http`, so it carries only what gokrb5 reads plus what a session store needs to make its decisions: method, host, remote address, cookies, **the `Authorization` header**, protocol, `URL.Scheme`, `TLS`, and the context. `Body` is `http.NoBody` — non-nil, so the usual `defer r.Body.Close()` is safe, but empty. `RequestURI` and the URL's path and query are deliberately absent, so do not key a session on them.
+The request handed to your manager is built by this middleware rather than by `net/http`, so it carries only what a session store needs to make its decisions: method, host, remote address, cookies, **the `Authorization` header**, protocol, `URL.Scheme`, `TLS`, and the context. `Body` is `http.NoBody` — non-nil, so the usual `defer r.Body.Close()` is safe, but empty. `RequestURI` and the URL's path and query are deliberately absent, so do not key a session on them.
 
-`Authorization` is credential material — the client's base64 Kerberos ticket, which is what gokrb5 reads it for. Do not log or serialise `r.Header` wholesale from a manager.
+`Authorization` is credential material: the client's Kerberos ticket. Do not log or serialise `r.Header` wholesale from a manager.
 
-Only `Flush` is provided beyond the `http.ResponseWriter` methods themselves, and it buffers rather than sending — the middleware has to see the whole response before it can tell an authentication outcome from a failure, so nothing streams through here. Probe for anything else with comma-ok or `http.ResponseController`; a bare `w.(http.Hijacker)` panics, and there is no connection behind this writer to hijack.
+Only `Flush` is provided beyond the `http.ResponseWriter` methods themselves, and it does nothing, since there is no connection behind this writer. Probe for anything else with comma-ok or `http.ResponseController`; a bare `w.(http.Hijacker)` panics, which fails the request.
 
 `r.Context()` is Fiber's, so a deadline or a tracing span installed by middleware upstream reaches your store through the usual `QueryContext`. Do not expect more of it than the application put there: Fiber's context is `context.Background()` unless something calls `SetContext`, and Fiber does not cancel it when a client disconnects.
 
@@ -305,19 +377,15 @@ The context is the one field that promise cannot cover, because its contents are
 
 `URL.Scheme` is not a drop-in replacement: Fiber returns `http` regardless of `X-Forwarded-Proto` unless `Config.TrustProxy` is on **and** the peer matches `TrustProxyConfig`. So behind a proxy, both fields can say "not secure" for a connection the client made over HTTPS. Either configure `TrustProxy` for your proxy's address and then trust the scheme, or set `Secure` unconditionally if the service is only ever reached over HTTPS.
 
-The two failure paths are not symmetric, which matters for monitoring. A manager whose `New` cannot persist makes gokrb5 abandon the request from inside its handler; the middleware treats that as an internal failure rather than an ordinary response — logged on its own throttle, passed to `OnError` as `ErrSPNEGOHandlerFailed`, and answered with the same sanitised `Internal Server Error` body a keytab failure gets, so a manager that reports a DSN or a driver error cannot leak it to an unauthenticated caller. A manager whose `Get` fails is different: gokrb5 discards that error and falls through to full ticket validation, so a broken read path degrades performance silently and is worth watching on the store's own side.
+The two failure paths are not symmetric, which matters for monitoring. A manager whose `New` cannot persist fails the request: its error is logged on a throttle of its own, passed to `OnError` wrapped in `ErrSPNEGOHandlerFailed`, and kept from the client, who gets the same sanitised `Internal Server Error` as for a keytab failure. A manager whose `Get` fails is different: the request falls through to full ticket validation, so a broken read path degrades silently and is worth watching on the store's own side.
 
-The two are told apart by the error your `New` returns, and by `WWW-Authenticate` — never by the status. The status is only ever the first one written, and a manager holding the raw `ResponseWriter` can write its own before it fails, which would otherwise mask the failure as an ordinary `200` or `4xx`.
-
-One caveat for whoever is on call. gokrb5 sends your manager's actual error to *its own* logger and writes only `Internal Server Error` to the response, so that boilerplate is what `ErrSPNEGOHandlerFailed` carries unless your manager wrote something itself. To see why the store refused, set `Log` or `UseFiberLogger` — or log it inside your manager, which is the more direct route.
-
-What it does carry is quoted and capped at 512 bytes, with a `(+N bytes)` suffix when there was more. Every string in this package's logs that the package did not write is treated that way — a manager's body, a `KeytabLookupFunc`'s error, a keytab path — because a newline in any of them would otherwise start a line of its own under the `spnego:` prefix. Quoting is not redaction: it keeps text from forging log lines and bounds how much of it lands, but a secret inside the cap still reaches the log, which is why what you return from a `KeytabLookupFunc` is yours to keep clean.
+The error is quoted in the log and capped at 512 bytes, with a `(+N bytes)` suffix when there was more. Every string in the `spnego:` lines that the package did not write is treated that way — a manager's or replay cache's error, a `KeytabLookupFunc`'s, a keytab path — because a newline in any of them would otherwise start a line of its own under the `spnego:` prefix. Quoting is not redaction: it keeps text from forging log lines and bounds how much of it lands, but a secret inside the cap still reaches the log, which is why what your code returns is yours to keep clean.
 
 gokrb5's own keytab parse errors are not quoted but dropped. They interpolate the whole file they were handed, and that file is key material: for a single-principal keytab the entire key fits inside the 512-byte cap, so quoting would have bounded it and logged it anyway. What is reported instead is the file's name, that it did not parse, and how many bytes were read — a rotation caught mid-write is short, a corrupt file usually is not.
 
 ### Observability
 
-`OnSuccess` and `OnError` are for metrics and audit; neither can change the outcome.
+`OnSuccess`, `OnReject` and `OnError` are for metrics and audit; none can change the outcome.
 
 ```go
 authMiddleware, err := spnego.New(spnego.Config{
@@ -325,27 +393,47 @@ authMiddleware, err := spnego.New(spnego.Config{
     OnSuccess: func(c fiber.Ctx, identity goidentity.Identity) {
         authSuccesses.Inc()
     },
+    OnReject: func(c fiber.Ctx, err error) {
+        code := "not Kerberos"
+        var krbErr messages.KRBError
+        if errors.As(err, &krbErr) {
+            code = errorcode.Lookup(krbErr.ErrorCode)
+        }
+        authRejections.WithLabelValues(code).Inc()
+    },
     OnError: func(c fiber.Ctx, err error) {
         authInternalErrors.Inc()
     },
 })
 ```
 
-The two do not cover every outcome, deliberately. `OnSuccess` fires only for a request that authenticated — a challenge, a continuation and a rejection are all *not* authenticated, and counting them as successes would overstate logins. `OnError` fires only when the middleware itself fails; a refused ticket is `Unauthorized`'s business, not an internal error. The error `OnError` receives carries the underlying cause, which names keytab paths and OS errors, so treat it as internal diagnostics rather than something to echo back.
+The three do not cover every outcome, deliberately. `OnSuccess` fires only for a request that authenticated. `OnReject` fires only for credentials that were refused: a challenge, or a negotiation with a leg still to come, is neither. `OnError` fires only when the middleware itself fails; a refused ticket is not an internal error. What `OnReject` and `OnError` receive names principals, keytab paths and OS errors, so treat it as internal diagnostics rather than something to echo back.
+
+`errorcode` is gokrb5's `iana/errorcode`, with the codes of RFC 4120. The usual causes of a rejection:
+
+| `ErrorCode` | Usual cause |
+| --- | --- |
+| `KRB_AP_ERR_SKEW` | The clocks of the client and this host differ by more than `MaxClockSkew`, or by any amount [just after a start](#replay-protection) |
+| `KRB_AP_ERR_NOKEY` | The keytab has no key of that encryption type for the principal in the ticket |
+| `KRB_AP_ERR_BADKEYVER`, `KRB_AP_ERR_BAD_INTEGRITY` | The keytab is older or newer than the key the ticket was issued with |
+| `KRB_AP_ERR_REPEAT` | The same request arrived twice, for example because a proxy retried it |
+| `KRB_AP_PATH_NOT_ACCEPTED` | A realm that is not in `AllowedRealms`, or would have to be in `TransitedRealms` |
+
+Errors that are not a `KRBError` concern the token around the ticket. The most common comes from a client that could not get a ticket and sends NTLM instead.
 
 ### Behind a reverse proxy
 
-gokrb5 binds ticket validation to the connection's peer address, which behind a proxy is the proxy rather than the client. A client presenting an address-restricted ticket will therefore be refused.
+A ticket can be restricted to its client's addresses, and what the middleware compares them with is the connection's peer, which behind a proxy is the proxy rather than the client. A client presenting an address-restricted ticket will therefore be refused.
 
 The middleware deliberately does **not** read `X-Forwarded-For` here: doing so would let a client choose the address its own ticket is validated against, which defeats the restriction entirely. If your clients use address-restricted tickets, terminate Kerberos at the edge or issue tickets without address restrictions.
 
+A client whose first choice is another mechanism needs two or three requests to authenticate, which have to arrive over one connection. A proxy that spreads them over several breaks such a negotiation. Clients that send a Kerberos ticket straight away are not affected.
+
 ### Logging
 
-gokrb5 writes a line for every request carrying a `Negotiate` token, with no level of its own: one on success, one on a refusal, and one on a token it cannot parse. On a busy service that is a line per request, so enabling this is not cheap on authenticated traffic. It is silent only for requests it declines to negotiate at all — no `Authorization` header, or one for a different scheme.
+`Log` and `UseFiberLogger` get a line for every request whose `Negotiate` token was accepted or refused, with the client's name or the reason. With a `SessionManager` there is also one for each session begun and each request served from one. The lines have no level. On a busy service that is a line per request, so enabling this is not cheap on authenticated traffic.
 
-One case escapes that rule: gokrb5 parses the client address before it looks at the token and logs when it cannot, so a listener whose remote addresses are not `host:port` — a Unix socket, for instance — produces a line on every request, including the opening challenge.
-
-Leaving both `Log` and `UseFiberLogger` unset keeps all of that off the log. Setting either one opts in, and note that neither honours Fiber's log level.
+Leaving both unset keeps all of that off the log. Setting either one opts in, and note that neither honours Fiber's log level.
 
 ### Customizing the unauthorized response
 
@@ -362,19 +450,19 @@ authMiddleware, err := spnego.New(spnego.Config{
 
 **This handler runs only when Kerberos authentication is actually refused** — when a client presented a ticket the service rejected.
 
-gokrb5 answers `401` in three different situations, and only one of them is a failure:
+A `401` is sent in three different situations, and only one of them is a failure:
 
 | WWW-Authenticate | Meaning | Reaches your handler |
 |---|---|---|
 | `Negotiate` (bare) | Opening challenge that starts the handshake | No |
-| `Negotiate oRQwEqADCgEB…` | Continuation token: retry with KRB5 | No |
+| `Negotiate oRQwEqADCgEB…` | Continuation token: the negotiation goes on | No |
 | `Negotiate oQcwBaADCgEC` | Ticket rejected | **Yes** |
 
-(Success is signalled by `Negotiate oRQwEqADCgEA…`, which differs from the continuation value only at the twelfth base64 character — `CgEA` versus `CgEB`.)
+These are the usual forms, and comparing strings will not tell them apart reliably. A reply that also carries a Kerberos message or a checksum is longer and starts differently. To a client that sends its Kerberos token without SPNEGO around it, a bare `Negotiate` is the rejection as well, and that one does reach your handler. (Success is signalled by `Negotiate oRQwEqADCgEA…`, or by a longer value that proves the server's identity to a client that asked for mutual authentication.)
 
 The first two are steps in a negotiation that can still succeed. `curl --negotiate` and every major browser begin SPNEGO only when an untouched `401` arrives, so rewriting either one — changing the status to `403`, say — would stop authentication from ever completing. They are always passed straight through, and your handler never sees them.
 
-One limitation worth knowing: gokrb5 sends the continuation value not only for a genuine continue, but also for a `Negotiate` header that fails base64 decoding or does not unmarshal as SPNEGO or raw KRB5. An NTLM-only client is therefore indistinguishable from a client mid-handshake, and those failures never reach your handler. Classifying them as rejections instead would break real continuations, which is the worse failure.
+The continuation value is also the answer to a `Negotiate` header that does not decode, or that carries the NTLM of a client without a Kerberos ticket. Those never reach your handler either. `OnReject` is called for them, with the reason.
 
 The rejection response's headers are already set when your handler runs, so setting a status and body leaves them in place. Removing the `WWW-Authenticate` header will break negotiation.
 
@@ -382,6 +470,19 @@ The rejection response's headers are already set when your handler runs, so sett
 
 - Fiber v3
 - Kerberos infrastructure
+
+## Standards
+
+| | |
+|---|---|
+| RFC 4559 | `Negotiate` authentication, over as many requests as the client needs |
+| RFC 4178 | SPNEGO, including the integrity check of the negotiation when Kerberos is not the client's first choice |
+| RFC 4121 | Kerberos tokens, inside SPNEGO or bare, with mutual authentication |
+| RFC 4120 | The checks that section 3.2.3 has a server make of a ticket and its authenticator |
+| RFC 3962, RFC 8009 | AES encryption with SHA-1 and SHA-2. RC4 and triple DES work too, unless `RequireAES` is set |
+| RFC 5929 | Channel bindings of the `tls-server-end-point` type, or any other that your application computes |
+
+NTLM, user-to-user authentication and anonymous tickets are not supported. Delegated credentials are ignored.
 
 ## Notes
 

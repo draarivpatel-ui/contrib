@@ -3,6 +3,7 @@ package spnego
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -13,7 +14,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path"
 	"path/filepath"
@@ -33,9 +33,7 @@ import (
 	"github.com/jcmturner/gokrb5/v8/credentials"
 	"github.com/jcmturner/gokrb5/v8/gssapi"
 	"github.com/jcmturner/gokrb5/v8/keytab"
-	"github.com/jcmturner/gokrb5/v8/service"
 	gospnego "github.com/jcmturner/gokrb5/v8/spnego"
-	"github.com/jcmturner/gokrb5/v8/types"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -77,29 +75,6 @@ func TestUnauthorizedNotCalledOnOpeningChallenge(t *testing.T) {
 		"SPNEGO's own body must reach the client, not just its headers")
 }
 
-// Only the rejection counts as a failure; the other two 401s can still succeed.
-func TestIsRejection(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		header string
-		want   bool
-	}{
-		{"opening challenge", "Negotiate", false},
-		{"continue needed", spnegoContinueNeeded, false},
-		{"accept completed", "Negotiate oRQwEqADCgEAoQsGCSqGSIb3EgECAg==", false},
-		{"rejected", spnegoRejected, true},
-		{"no header", "", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			headers := make(http.Header)
-			if tc.header != "" {
-				headers.Set(fiber.HeaderWWWAuthenticate, tc.header)
-			}
-			require.Equal(t, tc.want, isRejection(headers))
-		})
-	}
-}
-
 // Fiber's default handler would echo the keytab path and OS error to the client.
 func TestKeytabLookupErrorNotLeakedToClient(t *testing.T) {
 	secretPath := path.Join(t.TempDir(), "super-secret-location.keytab")
@@ -114,7 +89,7 @@ func TestKeytabLookupErrorNotLeakedToClient(t *testing.T) {
 	require.NotContains(t, string(ctx.Response.Body()), "permission denied")
 }
 
-// gokrb5 dereferences the keytab unconditionally, so a nil one panics.
+// A lookup that finds nothing and says nothing is a failure all the same.
 func TestNilKeytabFromLookup(t *testing.T) {
 	var ctx *fasthttp.RequestCtx
 	require.NotPanics(t, func() {
@@ -127,12 +102,11 @@ func TestNilKeytabFromLookup(t *testing.T) {
 
 // TestNextSkipsMiddleware covers the standard opt-out hook.
 func TestNextSkipsMiddleware(t *testing.T) {
-	filename := writeMockKeytab(t, t.TempDir(), "sso.keytab", "HTTP/sso.example.com")
-	lookupFunc, err := NewKeytabFileLookupFunc(filename)
-	require.NoError(t, err)
 	middleware, err := New(Config{
-		KeytabLookup: lookupFunc,
-		Next:         func(c fiber.Ctx) bool { return c.Path() == "/healthz" },
+		KeytabLookup: func() (*keytab.Keytab, error) {
+			return nil, errors.New("a health probe has no need of the keytab")
+		},
+		Next: func(c fiber.Ctx) bool { return c.Path() == "/healthz" },
 	})
 	require.NoError(t, err)
 
@@ -153,15 +127,12 @@ func TestNextSkipsMiddleware(t *testing.T) {
 func TestResolveLoggerNilFiberLogger(t *testing.T) {
 	t.Run("nil fiber logger does not panic", func(t *testing.T) {
 		require.NotPanics(t, func() {
-			require.Same(t, discardLogger, resolveLogger(Config{UseFiberLogger: true}, nil))
+			require.Nil(t, resolveLogger(Config{UseFiberLogger: true}, nil))
 		})
 	})
 
-	// "Off" discards, never nil: GetPACType calls Printf unchecked on the PAC path.
-	t.Run("gokrb5 logging is discarded unless asked for", func(t *testing.T) {
-		got := resolveLogger(Config{}, flog.DefaultLogger[*log.Logger]())
-		require.Same(t, discardLogger, got)
-		require.NotPanics(t, func() { got.Printf("a nil logger would panic here") })
+	t.Run("there is no logger unless asked for", func(t *testing.T) {
+		require.Nil(t, resolveLogger(Config{}, flog.DefaultLogger[*log.Logger]()))
 	})
 
 	t.Run("explicit logger wins", func(t *testing.T) {
@@ -563,12 +534,12 @@ func TestKeytabUnreadableIsNotCoveredFor(t *testing.T) {
 }
 
 // A field populated wrongly is worse than one left nil, because nil fails loudly.
-func TestRequestForSPNEGO(t *testing.T) {
+func TestSessionRequest(t *testing.T) {
 	var got *http.Request
 	app := fiber.New()
 	// A non-default verb: asserting GET would hold however the method was derived.
 	app.All("/*", func(c fiber.Ctx) error {
-		got = requestForSPNEGO(c, false)
+		got = sessionRequest(c)
 		return nil
 	})
 
@@ -584,58 +555,39 @@ func TestRequestForSPNEGO(t *testing.T) {
 	require.NotNil(t, got)
 	require.Equal(t, fiber.MethodPatch, got.Method)
 	require.Equal(t, "Negotiate abc", got.Header.Get(fiber.HeaderAuthorization))
-	// Cookies are withheld unless a manager needs them, so gokrb5 gets none of them.
-	require.Empty(t, got.Header.Get(fiber.HeaderCookie),
-		"cookies must not be forwarded without a session manager")
-	// Host is behind the same gate: unread without a manager, and it walks the headers.
-	require.Empty(t, got.Host, "the host is only for a session manager")
-
-	// RemoteAddr is the one field gokrb5 reads, constraining ticket verification.
+	require.Equal(t, "session=abc123", got.Header.Get(fiber.HeaderCookie))
+	require.Equal(t, "sso.example.com:8443", got.Host)
 	require.Equal(t, "203.0.113.7:55123", got.RemoteAddr)
-	addr, err := types.GetHostAddress(got.RemoteAddr)
-	require.NoError(t, err, "gokrb5 must be able to parse the address it is handed")
-	require.Equal(t, net.IPv4(203, 0, 113, 7).To4(), net.IP(addr.Address))
 
 	// URL carries at most a scheme; it is never a reconstruction of the target.
 	require.NotNil(t, got.URL)
 	require.Empty(t, got.URL.Path)
 	require.Empty(t, got.URL.RawQuery)
-	// Scheme and TLS serve a manager alone — a state copy and a header walk per request.
-	require.Empty(t, got.URL.Scheme,
-		"the scheme is only for a session manager")
-	require.Nil(t, got.TLS,
-		"the TLS state is only for a session manager")
+	require.Equal(t, "http", got.URL.Scheme)
+	require.Nil(t, got.TLS)
 }
 
 // net/http's invariant: a manager's "defer r.Body.Close()" would panic on nil.
-func TestRequestForSPNEGOHasANonNilBody(t *testing.T) {
-	build := func(t *testing.T, forSessionManager bool) *http.Request {
-		t.Helper()
-		var got *http.Request
-		app := fiber.New()
-		app.All("/*", func(c fiber.Ctx) error {
-			got = requestForSPNEGO(c, forSessionManager)
-			return nil
-		})
-		ctx := &fasthttp.RequestCtx{}
-		ctx.Request.SetRequestURI("/authenticate")
-		ctx.Request.Header.Set(fiber.HeaderHost, "sso.example.com")
-		app.Handler()(ctx)
-		require.NotNil(t, got)
-		return got
-	}
+func TestSessionRequestHasANonNilBody(t *testing.T) {
+	var got *http.Request
+	app := fiber.New()
+	app.All("/*", func(c fiber.Ctx) error {
+		got = sessionRequest(c)
+		return nil
+	})
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetRequestURI("/authenticate")
+	ctx.Request.Header.Set(fiber.HeaderHost, "sso.example.com")
+	app.Handler()(ctx)
+	require.NotNil(t, got)
 
-	// Both shapes: a refactor moving it behind the gate would leave the other nil.
-	for _, forSessionManager := range []bool{false, true} {
-		got := build(t, forSessionManager)
-		require.NotNil(t, got.Body, "net/http guarantees a server request has a body")
-		require.NotPanics(t, func() {
-			require.NoError(t, got.Body.Close(), "the idiom a manager will use")
-		})
-		read, err := io.ReadAll(got.Body)
-		require.NoError(t, err)
-		require.Empty(t, read, "there is no body to offer; fasthttp's is not an io.ReadCloser")
-	}
+	require.NotNil(t, got.Body, "net/http guarantees a server request has a body")
+	require.NotPanics(t, func() {
+		require.NoError(t, got.Body.Close(), "the idiom a manager will use")
+	})
+	read, err := io.ReadAll(got.Body)
+	require.NoError(t, err)
+	require.Empty(t, read, "there is no body to offer; fasthttp's is not an io.ReadCloser")
 }
 
 // Nothing handed to a session manager may point back into fasthttp's storage.
@@ -643,7 +595,7 @@ func TestRequestForSPNEGOHasANonNilBody(t *testing.T) {
 // A manager retaining r.Host would read another connection's bytes.
 //
 // Asserted on storage, not by a second request: fasthttp's pooling is not reliable.
-func TestRequestForSPNEGOCopiesOutOfTheRequestBuffer(t *testing.T) {
+func TestSessionRequestCopiesOutOfTheRequestBuffer(t *testing.T) {
 	raw := "POST /authenticate HTTP/1.1\r\n" +
 		"Host: sso.example.com:8443\r\n" +
 		"Authorization: Negotiate dGlja2V0\r\n" +
@@ -664,7 +616,7 @@ func TestRequestForSPNEGOCopiesOutOfTheRequestBuffer(t *testing.T) {
 		},
 	})
 	app.All("/*", func(c fiber.Ctx) error {
-		got = requestForSPNEGO(c, true)
+		got = sessionRequest(c)
 		return nil
 	})
 	app.Handler()(ctx)
@@ -707,27 +659,6 @@ func TestRequestForSPNEGOCopiesOutOfTheRequestBuffer(t *testing.T) {
 			}
 		}
 	}
-
-	// Without a manager the copy is skipped; asserted, since the gate is invisible.
-	//
-	// Pins an optimisation, not safety: if gokrb5 retains the request, delete this.
-	var bare *http.Request
-	bareCtx := &fasthttp.RequestCtx{}
-	require.NoError(t, bareCtx.Request.Read(bufio.NewReader(bytes.NewBufferString(raw))))
-	bareApp := fiber.New()
-	bareApp.All("/*", func(c fiber.Ctx) error {
-		bare = requestForSPNEGO(c, false)
-		return nil
-	})
-	bareApp.Handler()(bareCtx)
-	require.NotNil(t, bare)
-
-	require.True(t,
-		sharesStorage(bare.Header.Get(fiber.HeaderAuthorization),
-			bareCtx.Request.Header.Peek(fiber.HeaderAuthorization)),
-		"without a session manager the Authorization value has no reason to be copied; "+
-			"if gokrb5 now retains the request, clone it unconditionally and delete this")
-	require.Empty(t, bare.Host, "the host is only for a session manager")
 }
 
 // sharesStorage reports whether s begins inside b — Fiber hands out whole values.
@@ -744,35 +675,27 @@ func sharesStorage(s string, b []byte) bool {
 type carriedValueKey struct{}
 
 // Unset, the context is Background: no deadline, nothing joined to the app's trace.
-func TestRequestForSPNEGOCarriesFibersContext(t *testing.T) {
-	build := func(t *testing.T, forSessionManager bool) *http.Request {
-		t.Helper()
-		var got *http.Request
-		app := fiber.New()
-		app.All("/*", func(c fiber.Ctx) error {
-			c.SetContext(context.WithValue(context.Background(), carriedValueKey{}, "from the application"))
-			got = requestForSPNEGO(c, forSessionManager)
-			return nil
-		})
-		ctx := &fasthttp.RequestCtx{}
-		ctx.Request.SetRequestURI("/authenticate")
-		ctx.Request.Header.Set(fiber.HeaderHost, "sso.example.com")
-		app.Handler()(ctx)
-		require.NotNil(t, got)
-		return got
-	}
+func TestSessionRequestCarriesFibersContext(t *testing.T) {
+	var got *http.Request
+	app := fiber.New()
+	app.All("/*", func(c fiber.Ctx) error {
+		c.SetContext(context.WithValue(context.Background(), carriedValueKey{}, "from the application"))
+		got = sessionRequest(c)
+		return nil
+	})
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetRequestURI("/authenticate")
+	ctx.Request.Header.Set(fiber.HeaderHost, "sso.example.com")
+	app.Handler()(ctx)
 
-	require.Equal(t, "from the application", build(t, true).Context().Value(carriedValueKey{}),
+	require.NotNil(t, got)
+	require.Equal(t, "from the application", got.Context().Value(carriedValueKey{}),
 		"a session manager must reach its store under the application's context")
-
-	// Not carried without a manager: WithContext copies the whole request for nothing.
-	require.Nil(t, build(t, false).Context().Value(carriedValueKey{}),
-		"the context is only for a session manager")
 }
 
 // Whatever scheme Fiber reports is what the request states, and it never points
 // back into the request buffer.
-func TestRequestForSPNEGOReportsEverySchemeFaithfully(t *testing.T) {
+func TestSessionRequestReportsEverySchemeFaithfully(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		forwarded  string
@@ -801,7 +724,7 @@ func TestRequestForSPNEGOReportsEverySchemeFaithfully(t *testing.T) {
 				},
 			})
 			app.All("/*", func(c fiber.Ctx) error {
-				got = requestForSPNEGO(c, true)
+				got = sessionRequest(c)
 				return nil
 			})
 			app.Handler()(ctx)
@@ -829,7 +752,7 @@ func (c bufferBackedScheme) Scheme() string {
 // No header reaches the copying arm any more, since Fiber v3.5.0 answers with
 // one of its own two constants. A custom Ctx still can, and the copy is what
 // keeps such a scheme alive once fasthttp reuses the buffer.
-func TestRequestForSPNEGOCopiesASchemeItDoesNotRecognize(t *testing.T) {
+func TestSessionRequestCopiesASchemeItDoesNotRecognize(t *testing.T) {
 	raw := "GET /authenticate HTTP/1.1\r\n" +
 		"Host: sso.example.com\r\n" +
 		"X-Forwarded-Proto: wss\r\n\r\n"
@@ -840,7 +763,7 @@ func TestRequestForSPNEGOCopiesASchemeItDoesNotRecognize(t *testing.T) {
 	var got *http.Request
 	app := fiber.New()
 	app.All("/*", func(c fiber.Ctx) error {
-		got = requestForSPNEGO(bufferBackedScheme{Ctx: c}, true)
+		got = sessionRequest(bufferBackedScheme{Ctx: c})
 		return nil
 	})
 	app.Handler()(ctx)
@@ -855,7 +778,7 @@ func TestRequestForSPNEGOCopiesASchemeItDoesNotRecognize(t *testing.T) {
 // For an app that never calls SetContext, WithContext would allocate for nothing.
 //
 // Measured relatively, so an unrelated allocation moving does not break it.
-func TestRequestForSPNEGOSkipsTheContextCopyWhenThereIsNothingToCarry(t *testing.T) {
+func TestSessionRequestSkipsTheContextCopyWhenThereIsNothingToCarry(t *testing.T) {
 	allocs := func(t *testing.T, setContext bool) float64 {
 		t.Helper()
 		var measured float64
@@ -865,7 +788,7 @@ func TestRequestForSPNEGOSkipsTheContextCopyWhenThereIsNothingToCarry(t *testing
 				c.SetContext(context.WithValue(context.Background(), carriedValueKey{}, "x"))
 			}
 			measured = testing.AllocsPerRun(100, func() {
-				_ = requestForSPNEGO(c, true)
+				_ = sessionRequest(c)
 			})
 			return nil
 		})
@@ -881,9 +804,7 @@ func TestRequestForSPNEGOSkipsTheContextCopyWhenThereIsNothingToCarry(t *testing
 }
 
 // Proto pinned against its numbers, so ProtoAtLeast and Proto never disagree.
-//
-// Also the gate: without a manager, nothing copies the protocol out and parses it.
-func TestRequestForSPNEGOStatesTheProtocol(t *testing.T) {
+func TestSessionRequestStatesTheProtocol(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		raw  string
@@ -918,29 +839,25 @@ func TestRequestForSPNEGOStatesTheProtocol(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			build := func(forSessionManager bool) *http.Request {
-				raw := tc.raw
-				if raw == "" {
-					raw = "GET /authenticate HTTP/1.1\r\nHost: sso.example.com\r\n\r\n"
-				}
-				ctx := &fasthttp.RequestCtx{}
-				require.NoError(t, ctx.Request.Read(bufio.NewReader(bytes.NewBufferString(raw))))
-				if tc.protocol != "" {
-					ctx.Request.Header.SetProtocol(tc.protocol)
-				}
-
-				var got *http.Request
-				app := fiber.New()
-				app.All("/*", func(c fiber.Ctx) error {
-					got = requestForSPNEGO(c, forSessionManager)
-					return nil
-				})
-				app.Handler()(ctx)
-				require.NotNil(t, got)
-				return got
+			raw := tc.raw
+			if raw == "" {
+				raw = "GET /authenticate HTTP/1.1\r\nHost: sso.example.com\r\n\r\n"
+			}
+			ctx := &fasthttp.RequestCtx{}
+			require.NoError(t, ctx.Request.Read(bufio.NewReader(bytes.NewBufferString(raw))))
+			if tc.protocol != "" {
+				ctx.Request.Header.SetProtocol(tc.protocol)
 			}
 
-			got := build(true)
+			var got *http.Request
+			app := fiber.New()
+			app.All("/*", func(c fiber.Ctx) error {
+				got = sessionRequest(c)
+				return nil
+			})
+			app.Handler()(ctx)
+			require.NotNil(t, got)
+
 			require.Equal(t, tc.wantProto, got.Proto)
 			require.Equal(t, tc.wantMajor, got.ProtoMajor)
 			require.Equal(t, tc.wantMinor, got.ProtoMinor)
@@ -948,21 +865,16 @@ func TestRequestForSPNEGOStatesTheProtocol(t *testing.T) {
 				"the numbers must agree with the string")
 			// RequestURI stays empty: the path cannot be reconstructed faithfully.
 			require.Empty(t, got.RequestURI)
-
-			bare := build(false)
-			require.Empty(t, bare.Proto, "the protocol is only for a session manager")
-			require.Zero(t, bare.ProtoMajor)
-			require.Zero(t, bare.ProtoMinor)
 		})
 	}
 }
 
 // A manager reads its session from the cookies, so withholding them misses every time.
-func TestRequestForSPNEGOForwardsCookiesForSessionManager(t *testing.T) {
+func TestSessionRequestForwardsCookiesForSessionManager(t *testing.T) {
 	var got *http.Request
 	app := fiber.New()
 	app.All("/*", func(c fiber.Ctx) error {
-		got = requestForSPNEGO(c, true)
+		got = sessionRequest(c)
 		return nil
 	})
 
@@ -975,14 +887,14 @@ func TestRequestForSPNEGOForwardsCookiesForSessionManager(t *testing.T) {
 	require.NotNil(t, got)
 	require.Equal(t, "session=abc123", got.Header.Get(fiber.HeaderCookie))
 	cookie, err := (&http.Request{Header: got.Header}).Cookie("session")
-	require.NoError(t, err, "gokrb5's session manager reads cookies off this request")
+	require.NoError(t, err, "a session manager reads cookies off this request")
 	require.Equal(t, "abc123", cookie.Value)
 }
 
 // A client that sends more than one Cookie line.
 //
 // Raw, not Add: Add merges into one line, while two real lines expose the bug.
-func TestRequestForSPNEGOForwardsEveryCookie(t *testing.T) {
+func TestSessionRequestForwardsEveryCookie(t *testing.T) {
 	raw := "GET /authenticate HTTP/1.1\r\n" +
 		"Host: sso.example.com\r\n" +
 		"Cookie: unrelated=1\r\n" +
@@ -996,7 +908,7 @@ func TestRequestForSPNEGOForwardsEveryCookie(t *testing.T) {
 	var got *http.Request
 	app := fiber.New()
 	app.All("/*", func(c fiber.Ctx) error {
-		got = requestForSPNEGO(c, true)
+		got = sessionRequest(c)
 		return nil
 	})
 	app.Handler()(ctx)
@@ -1012,7 +924,7 @@ func TestRequestForSPNEGOForwardsEveryCookie(t *testing.T) {
 }
 
 // A cookie with no "=" renders faithfully either way and is lookupable by neither.
-func TestRequestForSPNEGODropsValuelessCookies(t *testing.T) {
+func TestSessionRequestDropsValuelessCookies(t *testing.T) {
 	raw := "GET /authenticate HTTP/1.1\r\n" +
 		"Host: sso.example.com\r\n" +
 		"Cookie: legacyflag\r\n" +
@@ -1024,7 +936,7 @@ func TestRequestForSPNEGODropsValuelessCookies(t *testing.T) {
 	var got *http.Request
 	app := fiber.New()
 	app.All("/*", func(c fiber.Ctx) error {
-		got = requestForSPNEGO(c, true)
+		got = sessionRequest(c)
 		return nil
 	})
 	app.Handler()(ctx)
@@ -1041,7 +953,7 @@ func TestRequestForSPNEGODropsValuelessCookies(t *testing.T) {
 }
 
 // fasthttp parses "=sneaky" to the same empty key, so rendering invents a cookie.
-func TestRequestForSPNEGODropsLeadingEqualsCookies(t *testing.T) {
+func TestSessionRequestDropsLeadingEqualsCookies(t *testing.T) {
 	raw := "GET /authenticate HTTP/1.1\r\n" +
 		"Host: sso.example.com\r\n" +
 		"Cookie: =sneaky\r\n" +
@@ -1053,7 +965,7 @@ func TestRequestForSPNEGODropsLeadingEqualsCookies(t *testing.T) {
 	var got *http.Request
 	app := fiber.New()
 	app.All("/*", func(c fiber.Ctx) error {
-		got = requestForSPNEGO(c, true)
+		got = sessionRequest(c)
 		return nil
 	})
 	app.Handler()(ctx)
@@ -1069,7 +981,7 @@ func TestRequestForSPNEGODropsLeadingEqualsCookies(t *testing.T) {
 // A nameless cookie other than first, where the separator can go wrong alone.
 //
 // At the head no separator is written, so neither test notices "a=1; ; b=2".
-func TestRequestForSPNEGOSkipsNamelessCookiesWithoutLeavingAGap(t *testing.T) {
+func TestSessionRequestSkipsNamelessCookiesWithoutLeavingAGap(t *testing.T) {
 	raw := "GET /authenticate HTTP/1.1\r\n" +
 		"Host: sso.example.com\r\n" +
 		"Cookie: first=one\r\n" +
@@ -1082,7 +994,7 @@ func TestRequestForSPNEGOSkipsNamelessCookiesWithoutLeavingAGap(t *testing.T) {
 	var got *http.Request
 	app := fiber.New()
 	app.All("/*", func(c fiber.Ctx) error {
-		got = requestForSPNEGO(c, true)
+		got = sessionRequest(c)
 		return nil
 	})
 	app.Handler()(ctx)
@@ -1104,13 +1016,13 @@ func TestRequestForSPNEGOSkipsNamelessCookiesWithoutLeavingAGap(t *testing.T) {
 // What a store reads to decide whether its session cookie may be Secure.
 //
 // The TLS case needs a real *tls.Conn, or nothing distinguishes it from nil.
-func TestRequestForSPNEGOCarriesSchemeAndTLS(t *testing.T) {
+func TestSessionRequestCarriesSchemeAndTLS(t *testing.T) {
 	build := func(t *testing.T, ctx *fasthttp.RequestCtx) *http.Request {
 		t.Helper()
 		var got *http.Request
 		app := fiber.New()
 		app.All("/*", func(c fiber.Ctx) error {
-			got = requestForSPNEGO(c, true)
+			got = sessionRequest(c)
 			return nil
 		})
 		ctx.Request.Header.SetMethod(fiber.MethodGet)
@@ -1139,105 +1051,59 @@ func TestRequestForSPNEGOCarriesSchemeAndTLS(t *testing.T) {
 	})
 }
 
-// A zero field must leave gokrb5's own default standing.
-func TestServiceSettingsPassesOnlyWhatWasSet(t *testing.T) {
-	t.Run("an empty config sets nothing", func(t *testing.T) {
-		opts := serviceSettings(Config{})
-		settings := service.NewSettings(nil, opts...)
-
-		// Why the slice is clipped: a future append would race across concurrent requests.
-		require.Equal(t, len(opts), cap(opts),
-			"a config that sets nothing must not hand gokrb5 room to append into")
-
-		require.Empty(t, settings.KeytabPrincipal())
-		require.Equal(t, 5*time.Minute, settings.MaxClockSkew(),
-			"a zero skew must leave gokrb5's default, not pin one here")
-		require.True(t, settings.DecodePAC(),
-			"PAC decoding is what populates group SIDs; it must stay on by default")
-		require.False(t, settings.RequireHostAddr())
-		require.Nil(t, settings.SessionManager())
-		// The one thing an empty config sets: "no logging" means discarding, not none.
-		require.Same(t, discardLogger, settings.Logger())
-	})
-
-	t.Run("every field reaches gokrb5", func(t *testing.T) {
-		manager := &recordingSessionManager{}
-		logger := log.New(io.Discard, "", 0)
-		opts := serviceSettings(Config{
-			Log:                logger,
-			KeytabPrincipal:    "HTTP/other.example.com",
-			MaxClockSkew:       90 * time.Second,
-			DisablePACDecoding: true,
-			RequireHostAddress: true,
-			SessionManager:     manager,
-		})
-		settings := service.NewSettings(nil, opts...)
-
-		// SName is never set: gokrb5's SPNEGO path does not read it.
-		require.Empty(t, settings.SName(),
-			"SName must stay unset — VerifyAPREQ ignores it")
-		// gokrb5 parses the override into a PrincipalName, so the assertion meets it there.
-		require.NotNil(t, settings.KeytabPrincipal())
-		require.Equal(t, []string{"HTTP", "other.example.com"},
-			settings.KeytabPrincipal().NameString)
-		require.Equal(t, 90*time.Second, settings.MaxClockSkew())
-		require.False(t, settings.DecodePAC())
-		require.True(t, settings.RequireHostAddr())
-		// Wrapped, so a refused New is a fact rather than read back out of the response.
-		probe, ok := settings.SessionManager().(*sessionManagerProbe)
-		require.True(t, ok, "the session manager must be wrapped in the probe")
-		require.Same(t, manager, probe.delegate)
-		require.Same(t, logger, settings.Logger())
-	})
-}
+// storedKey is what every release so far has kept sessions under. With another
+// one, an upgrade would sign everybody out.
+const storedKey = "github.com/jcmturner/gokrb5/v8/sessionCredentials"
 
 // Keeps what it was handed, so a test can tell the middleware wired it up.
 type recordingSessionManager struct {
+	onNew  func(w http.ResponseWriter)
 	mu     sync.Mutex
 	stored []byte
-	gets   int
+	news   []*http.Request
+	gets   []*http.Request
 }
 
-// gokrb5 calls New only after a ticket validates, which needs a KDC.
-func (m *recordingSessionManager) New(_ http.ResponseWriter, _ *http.Request, _ string, v []byte) error {
+func (m *recordingSessionManager) New(w http.ResponseWriter, r *http.Request, k string, v []byte) error {
+	if k != storedKey {
+		return fmt.Errorf("a session under the key %q", k)
+	}
+	if m.onNew != nil {
+		m.onNew(w)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.news = append(m.news, r)
 	m.stored = v
 	return nil
 }
 
-func (m *recordingSessionManager) Get(_ *http.Request, _ string) ([]byte, error) {
+func (m *recordingSessionManager) Get(r *http.Request, k string) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.gets++
+	m.gets = append(m.gets, r)
+	if k != storedKey {
+		return nil, nil
+	}
 	return m.stored, nil
-}
-
-// getCalls shows gokrb5 consulted the session, so the manager was wired through.
-func (m *recordingSessionManager) getCalls() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.gets
 }
 
 // The hook runs before the chain, with the same identity the handler will read.
 func TestOnSuccessSeesTheIdentity(t *testing.T) {
-	user := goidentity.NewUser("alice")
-	user.SetDomain("EXAMPLE.LOCAL")
-	stubAuthenticate(t, func(http.ResponseWriter, *http.Request) goidentity.Identity {
-		return &user
-	})
+	lookup, signIn := signedIn(t)
 
 	var (
-		order    []string
-		seen     goidentity.Identity
-		hookRuns int
+		order     []string
+		seen      goidentity.Identity
+		inContext goidentity.Identity
+		hookRuns  int
 	)
 	middleware, err := New(Config{
-		KeytabLookup: testKeytabLookup(t),
-		OnSuccess: func(_ fiber.Ctx, identity goidentity.Identity) {
+		KeytabLookup: lookup,
+		OnSuccess: func(c fiber.Ctx, identity goidentity.Identity) {
 			hookRuns++
 			seen = identity
+			inContext, _ = GetAuthenticatedIdentityFromContext(c)
 			order = append(order, "hook")
 		},
 	})
@@ -1251,11 +1117,13 @@ func TestOnSuccessSeesTheIdentity(t *testing.T) {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod(fiber.MethodGet)
 	ctx.Request.SetRequestURI("/authenticate")
+	signIn(ctx)
 	app.Handler()(ctx)
 
 	require.Equal(t, 1, hookRuns, "the hook must run once per authenticated request")
 	require.NotNil(t, seen)
 	require.Equal(t, "alice", seen.UserName())
+	require.Same(t, seen, inContext, "the context has it by then")
 	require.Equal(t, []string{"hook", "handler"}, order,
 		"the hook must not wait on the rest of the chain")
 }
@@ -1313,9 +1181,7 @@ func TestOnErrorNotCalledOnAuthenticationFailure(t *testing.T) {
 	require.Zero(t, hookRuns, "a refused ticket is not an internal failure")
 }
 
-// gokrb5 consults the manager before the header, so no ticket is needed.
-//
-// Covers that service.SessionManager is passed through; cookies are covered elsewhere.
+// The manager is consulted before the credentials, so no ticket is needed.
 func TestSessionManagerServesFromSessionWithoutATicket(t *testing.T) {
 	established := credentials.New("alice", "EXAMPLE.LOCAL")
 	established.SetAuthenticated(true)
@@ -1347,34 +1213,28 @@ func TestSessionManagerServesFromSessionWithoutATicket(t *testing.T) {
 	require.NotNil(t, seen, "the session identity must reach the handler")
 	require.Equal(t, "alice", seen.UserName())
 
-	require.Positive(t, manager.getCalls(),
-		"gokrb5 must have consulted the session manager")
+	require.NotEmpty(t, manager.gets, "the session manager must have been consulted")
 
 	// A resumed session carries no token, and the manager never held the writer.
 	require.Empty(t, ctx.Response.Header.Peek(fiber.HeaderWWWAuthenticate),
 		"a session served without an exchange has no token to prove one")
 }
 
-// Replaying the 5xx would fail every request with nothing logged.
-//
-// The stub writes exactly what spnegoInternalServerError does; gokrb5 needs a KDC.
+// Answering 500 alone would fail every request with nothing logged.
 func TestSPNEGOInternalFailureIsReportedNotSwallowed(t *testing.T) {
 	var logged bytes.Buffer
 	flog.SetOutput(&logged)
 	t.Cleanup(func() { flog.SetOutput(os.Stderr) })
 
-	stubAuthenticate(t, func(w http.ResponseWriter, _ *http.Request) goidentity.Identity {
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return nil
-	})
-
+	lookup, signIn := signedIn(t)
 	var (
 		hookErr  error
 		hookRuns int
 		reached  bool
 	)
 	middleware, err := New(Config{
-		KeytabLookup: testKeytabLookup(t),
+		KeytabLookup:   lookup,
+		SessionManager: &failingSessionManager{},
 		OnError: func(_ fiber.Ctx, err error) {
 			hookRuns++
 			hookErr = err
@@ -1390,55 +1250,73 @@ func TestSPNEGOInternalFailureIsReportedNotSwallowed(t *testing.T) {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod(fiber.MethodGet)
 	ctx.Request.SetRequestURI("/authenticate")
+	signIn(ctx)
 	app.Handler()(ctx)
 
 	require.False(t, reached, "a failing handler must not authenticate anyone")
 	require.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode())
-	require.Equal(t, 1, hookRuns, "a 5xx from inside SPNEGO must reach OnError")
+	require.Equal(t, 1, hookRuns, "an internal failure must reach OnError")
 	require.ErrorIs(t, hookErr, ErrSPNEGOHandlerFailed)
-	require.Contains(t, logged.String(), "spnego:",
+	require.ErrorIs(t, hookErr, errSessionStoreDown, "with the store's own reason")
+	require.Contains(t, logged.String(), "spnego: "+ErrSPNEGOHandlerFailed.Error(),
 		"and must reach the log, not just the client")
+	require.Contains(t, logged.String(), errSessionStoreDown.Error())
+}
+
+// The tokens come from anyone, and what decodes them must not end the process.
+func TestPanicWhileAuthenticatingIsAnInternalFailure(t *testing.T) {
+	flog.SetOutput(io.Discard)
+	t.Cleanup(func() { flog.SetOutput(os.Stderr) })
+
+	lookup, signIn := signedIn(t)
+	var hookErr error
+	ctx := serveProtected(t, Config{
+		KeytabLookup: lookup,
+		SessionManager: &recordingSessionManager{
+			onNew: func(http.ResponseWriter) { panic("index out of range") },
+		},
+		OnError: func(_ fiber.Ctx, err error) { hookErr = err },
+	}, signIn)
+
+	require.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode())
+	require.Equal(t, "Internal Server Error", string(ctx.Response.Body()))
+	require.ErrorIs(t, hookErr, ErrSPNEGOHandlerFailed)
+	require.ErrorContains(t, hookErr, "panic: index out of range")
 }
 
 // A stored session whose Set-Cookie never leaves is one the client cannot present.
 //
-// Only this test notices copyHeadersTo moving after the write, or Add becoming Set.
+// The status and the body are the application's to choose, not the manager's.
 func TestSessionCookieIsReplayedOnSuccess(t *testing.T) {
-	user := goidentity.NewUser("alice")
-	stubAuthenticate(t, func(w http.ResponseWriter, _ *http.Request) goidentity.Identity {
-		// gokrb5's order: session cookie, then accept header, then the inner handler.
-		http.SetCookie(w, &http.Cookie{Name: "spnego-session", Value: "opaque-session-id", Path: "/"})
-		w.Header().Set(fiber.HeaderWWWAuthenticate, "Negotiate accepted")
-		return &user
-	})
-
+	lookup, signIn := signedIn(t)
 	ctx := serveProtected(t, Config{
-		KeytabLookup:   testKeytabLookup(t),
-		SessionManager: &recordingSessionManager{},
-	})
+		KeytabLookup: lookup,
+		SessionManager: &recordingSessionManager{onNew: func(w http.ResponseWriter) {
+			http.SetCookie(w, &http.Cookie{Name: "spnego-session", Value: "opaque-session-id", Path: "/"})
+			w.WriteHeader(http.StatusTeapot)
+			_, _ = w.Write([]byte("from the manager"))
+		}},
+	}, signIn)
 
 	require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
+	require.Equal(t, "authenticated", string(ctx.Response.Body()))
 	require.Contains(t, string(ctx.Response.Header.Peek(fiber.HeaderSetCookie)), "opaque-session-id",
 		"a session the client never receives is a session it can never present")
-	require.Equal(t, "Negotiate accepted", string(ctx.Response.Header.Peek(fiber.HeaderWWWAuthenticate)))
+	require.Equal(t, spnegoAccepted, string(ctx.Response.Header.Peek(fiber.HeaderWWWAuthenticate)))
 }
 
 // TestEveryValueOfARepeatedHeaderIsReplayed pins Add over Set in copyHeadersTo.
 //
 // Set-Cookie survives Set via fasthttp; two Vary lines would lose all but the last.
 func TestEveryValueOfARepeatedHeaderIsReplayed(t *testing.T) {
-	user := goidentity.NewUser("alice")
-	stubAuthenticate(t, func(w http.ResponseWriter, _ *http.Request) goidentity.Identity {
-		w.Header().Add(fiber.HeaderVary, fiber.HeaderCookie)
-		w.Header().Add(fiber.HeaderVary, fiber.HeaderAuthorization)
-		w.Header().Set(fiber.HeaderWWWAuthenticate, "Negotiate accepted")
-		return &user
-	})
-
+	lookup, signIn := signedIn(t)
 	ctx := serveProtected(t, Config{
-		KeytabLookup:   testKeytabLookup(t),
-		SessionManager: &recordingSessionManager{},
-	})
+		KeytabLookup: lookup,
+		SessionManager: &recordingSessionManager{onNew: func(w http.ResponseWriter) {
+			w.Header().Add(fiber.HeaderVary, fiber.HeaderCookie)
+			w.Header().Add(fiber.HeaderVary, fiber.HeaderAuthorization)
+		}},
+	}, signIn)
 
 	var vary []string
 	for key, value := range ctx.Response.Header.All() {
@@ -1450,7 +1328,7 @@ func TestEveryValueOfARepeatedHeaderIsReplayed(t *testing.T) {
 		"every value of a repeated header must survive the replay, not just the last")
 }
 
-// What the 5xx branch withholds: a manager's DSN or driver error.
+// What a failure withholds: a manager's DSN or driver error.
 //
 // A Set-Cookie written before the failure would advertise a phantom session.
 func TestSPNEGOInternalFailureDoesNotLeakTheHandlerBody(t *testing.T) {
@@ -1458,16 +1336,17 @@ func TestSPNEGOInternalFailureDoesNotLeakTheHandlerBody(t *testing.T) {
 	t.Cleanup(func() { flog.SetOutput(os.Stderr) })
 
 	const secret = "postgres://user:hunter2@db.internal:5432/sessions"
-	stubAuthenticate(t, func(w http.ResponseWriter, _ *http.Request) goidentity.Identity {
-		http.SetCookie(w, &http.Cookie{Name: "spnego-session", Value: "never-stored"})
-		http.Error(w, "could not reach "+secret, http.StatusInternalServerError)
-		return nil
-	})
-
+	lookup, signIn := signedIn(t)
 	var handlerErr error
 	middleware, err := New(Config{
-		KeytabLookup:   testKeytabLookup(t),
-		SessionManager: &recordingSessionManager{},
+		KeytabLookup: lookup,
+		SessionManager: &failingSessionManager{
+			onNew: func(w http.ResponseWriter) {
+				http.SetCookie(w, &http.Cookie{Name: "spnego-session", Value: "never-stored"})
+				http.Error(w, "could not reach "+secret, http.StatusOK)
+			},
+			err: errors.New("could not reach " + secret),
+		},
 	})
 	require.NoError(t, err)
 
@@ -1483,6 +1362,7 @@ func TestSPNEGOInternalFailureDoesNotLeakTheHandlerBody(t *testing.T) {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod(fiber.MethodGet)
 	ctx.Request.SetRequestURI("/authenticate")
+	signIn(ctx)
 	app.Handler()(ctx)
 
 	require.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode())
@@ -1498,37 +1378,6 @@ func TestSPNEGOInternalFailureDoesNotLeakTheHandlerBody(t *testing.T) {
 		"the application's ErrorHandler must see it, as it does a keytab failure")
 }
 
-// The shape a real session manager produces, which a 5xx-only test misses.
-//
-// A body write pins the status at 200, so testing "not an outcome" is what catches it.
-func TestSPNEGOHandlerFailureCaughtWhenItWritesBeforeFailing(t *testing.T) {
-	flog.SetOutput(io.Discard)
-	t.Cleanup(func() { flog.SetOutput(os.Stderr) })
-
-	const secret = "postgres://user:hunter2@db.internal:5432/sessions"
-	stubAuthenticate(t, func(w http.ResponseWriter, _ *http.Request) goidentity.Identity {
-		http.SetCookie(w, &http.Cookie{Name: "spnego-session", Value: "never-stored"})
-		// Body first — this is what pins the recorder at 200.
-		_, _ = fmt.Fprintf(w, "could not reach %s", secret)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return nil
-	})
-
-	var hookRuns int
-	ctx := serveProtected(t, Config{
-		KeytabLookup:   testKeytabLookup(t),
-		SessionManager: &recordingSessionManager{},
-		OnError:        func(fiber.Ctx, error) { hookRuns++ },
-	})
-
-	require.Equal(t, fasthttp.StatusInternalServerError, ctx.Response.StatusCode(),
-		"a request that did not authenticate must never be answered 200")
-	require.Equal(t, "Internal Server Error", string(ctx.Response.Body()))
-	require.NotContains(t, string(ctx.Response.Body()), "hunter2")
-	require.Empty(t, ctx.Response.Header.Peek(fiber.HeaderSetCookie))
-	require.Equal(t, 1, hookRuns)
-}
-
 // One shared throttle would hide a broken session store behind a keytab line.
 func TestInternalFailureKindsThrottleIndependently(t *testing.T) {
 	var logged bytes.Buffer
@@ -1536,7 +1385,7 @@ func TestInternalFailureKindsThrottleIndependently(t *testing.T) {
 	t.Cleanup(func() { flog.SetOutput(os.Stderr) })
 
 	// Fails once then succeeds, so one request takes each path.
-	lookup := testKeytabLookup(t)
+	lookup, signIn := signedIn(t)
 	var calls int
 	failing := func() (*keytab.Keytab, error) {
 		calls++
@@ -1545,12 +1394,7 @@ func TestInternalFailureKindsThrottleIndependently(t *testing.T) {
 		}
 		return lookup()
 	}
-	stubAuthenticate(t, func(w http.ResponseWriter, _ *http.Request) goidentity.Identity {
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return nil
-	})
-
-	middleware, err := New(Config{KeytabLookup: failing})
+	middleware, err := New(Config{KeytabLookup: failing, SessionManager: &failingSessionManager{}})
 	require.NoError(t, err)
 	app := fiber.New()
 	app.Get("/authenticate", middleware, func(c fiber.Ctx) error {
@@ -1561,6 +1405,7 @@ func TestInternalFailureKindsThrottleIndependently(t *testing.T) {
 		ctx := &fasthttp.RequestCtx{}
 		ctx.Request.Header.SetMethod(fiber.MethodGet)
 		ctx.Request.SetRequestURI("/authenticate")
+		signIn(ctx)
 		handler(ctx)
 	}
 
@@ -1586,88 +1431,6 @@ func TestChallengeIsNotAnInternalFailure(t *testing.T) {
 	require.Equal(t, fasthttp.StatusUnauthorized, ctx.Response.StatusCode())
 	require.Zero(t, hookRuns)
 	require.NotContains(t, logged.String(), "spnego:")
-}
-
-// PAC decoding puts the group SIDs on the identity, so Authorized answers directly.
-//
-// The real *credentials.Credentials; a PAC needs a KDC, so AD creds are set directly.
-func TestAuthenticatedIdentityCarriesADGroups(t *testing.T) {
-	const admins = "S-1-5-21-1004336348-1177238915-682003330-512"
-
-	creds := credentials.New("alice", "EXAMPLE.LOCAL")
-	creds.SetADCredentials(credentials.ADCredentials{
-		EffectiveName:       "alice",
-		LogonDomainName:     "EXAMPLE",
-		GroupMembershipSIDs: []string{admins},
-	})
-	stubAuthenticate(t, func(http.ResponseWriter, *http.Request) goidentity.Identity {
-		return creds
-	})
-
-	var (
-		isAdmin bool
-		isOther bool
-		attrs   []string
-	)
-	middleware, err := New(Config{KeytabLookup: testKeytabLookup(t)})
-	require.NoError(t, err)
-
-	app := fiber.New()
-	app.Get("/authenticate", middleware, func(c fiber.Ctx) error {
-		identity, ok := GetAuthenticatedIdentityFromContext(c)
-		require.True(t, ok)
-		isAdmin = identity.Authorized(admins)
-		isOther = identity.Authorized("S-1-5-21-0000000000-0000000000-0000000000-999")
-		attrs = identity.AuthzAttributes()
-		return c.SendString("authenticated")
-	})
-
-	ctx := &fasthttp.RequestCtx{}
-	ctx.Request.Header.SetMethod(fiber.MethodGet)
-	ctx.Request.SetRequestURI("/authenticate")
-	app.Handler()(ctx)
-
-	require.True(t, isAdmin, "a group the caller is in must authorize")
-	require.False(t, isOther, "a group the caller is not in must not")
-	require.Contains(t, attrs, admins)
-}
-
-// The wiring, which requestForSPNEGO cannot show — it takes the decision as an argument.
-func TestCookieForwardingFollowsTheSessionManager(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		manager service.SessionMgr
-		want    string
-	}{
-		{
-			name:    "withheld without a session manager",
-			manager: nil,
-			want:    "",
-		},
-		{
-			name:    "forwarded for a session manager",
-			manager: &recordingSessionManager{},
-			want:    "session=abc123",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var handed *http.Request
-			stubAuthenticate(t, func(_ http.ResponseWriter, r *http.Request) goidentity.Identity {
-				handed = r
-				return nil
-			})
-
-			serveProtected(t, Config{
-				KeytabLookup:   testKeytabLookup(t),
-				SessionManager: tc.manager,
-			}, func(ctx *fasthttp.RequestCtx) {
-				ctx.Request.Header.Set(fiber.HeaderCookie, "session=abc123")
-			})
-
-			require.NotNil(t, handed, "the stub must have seen the built request")
-			require.Equal(t, tc.want, handed.Header.Get(fiber.HeaderCookie))
-		})
-	}
 }
 
 // New treats a zero field as unset rather than reading the variable.
@@ -2095,38 +1858,10 @@ func TestEmitDoesNotHoldReloadLock(t *testing.T) {
 	require.False(t, locked, "a queued line must be written with the reload lock released")
 }
 
-// Replaces SPNEGO acceptance, so the authenticated branch runs without a KDC.
-//
-// gokrb5 attaches the identity to a derived request, so ours must not be passed through.
-func stubAuthenticate(t *testing.T, accept func(w http.ResponseWriter, r *http.Request) goidentity.Identity) {
-	t.Helper()
-	previous := authenticate
-	authenticate = func(inner http.Handler, _ *keytab.Keytab, _ ...func(*service.Settings)) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			id := accept(w, r)
-			if id == nil {
-				return
-			}
-			inner.ServeHTTP(w, goidentity.AddToHTTPRequestContext(id, r))
-		})
-	}
-	t.Cleanup(func() { authenticate = previous })
-}
-
 // Identity reaches the handler, the accept header is replayed, errors propagate.
 func TestAuthenticatedRequestPropagatesIdentityAndError(t *testing.T) {
-	user := goidentity.NewUser("alice")
-	user.SetDomain("EXAMPLE.LOCAL")
-	stubAuthenticate(t, func(w http.ResponseWriter, _ *http.Request) goidentity.Identity {
-		// SPNEGO writes the accept header before the inner handler, so the recorder holds it.
-		w.Header().Set(fiber.HeaderWWWAuthenticate, "Negotiate accepted")
-		return &user
-	})
-
-	filename := writeMockKeytab(t, t.TempDir(), "sso.keytab", "HTTP/sso.example.com")
-	lookupFunc, err := NewKeytabFileLookupFunc(filename)
-	require.NoError(t, err)
-	middleware, err := New(Config{KeytabLookup: lookupFunc})
+	lookup, signIn := signedIn(t)
+	middleware, err := New(Config{KeytabLookup: lookup})
 	require.NoError(t, err)
 
 	downstream := errors.New("downstream failed")
@@ -2145,13 +1880,13 @@ func TestAuthenticatedRequestPropagatesIdentityAndError(t *testing.T) {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.Header.SetMethod(fiber.MethodGet)
 	ctx.Request.SetRequestURI("/authenticate")
+	signIn(ctx)
 	app.Handler()(ctx)
 
 	require.NotNil(t, seen, "the authenticated identity must reach the handler")
 	require.Equal(t, "alice", seen.UserName())
-	require.Equal(t, "EXAMPLE.LOCAL", seen.Domain())
-	require.Equal(t, "Negotiate accepted", string(ctx.Response.Header.Peek(fiber.HeaderWWWAuthenticate)),
-		"the accept-completed header must be replayed for mutual authentication")
+	require.Equal(t, testRealm, seen.Domain())
+	require.Equal(t, spnegoAccepted, string(ctx.Response.Header.Peek(fiber.HeaderWWWAuthenticate)))
 	require.Equal(t, fiber.StatusTeapot, ctx.Response.StatusCode(),
 		"the downstream error must be returned, not swallowed")
 }
@@ -2200,18 +1935,16 @@ func TestFallbackToSystemKeytabValidatesAtStartup(t *testing.T) {
 	})
 }
 
-// The plumbing from Config.Log into gokrb5, which resolveLogger alone does not cover.
-func TestConfigLogReachesGokrb5(t *testing.T) {
+// The plumbing from Config.Log, which resolveLogger alone does not cover.
+func TestConfigLogReceivesDiagnostics(t *testing.T) {
 	var captured bytes.Buffer
 	serveProtected(t, Config{
 		KeytabLookup: testKeytabLookup(t),
 		Log:          log.New(&captured, "", 0),
 	}, func(ctx *fasthttp.RequestCtx) {
-		// A malformed Negotiate token makes gokrb5 log its own diagnostic.
 		ctx.Request.Header.Set(fiber.HeaderAuthorization, "Negotiate !!!not-base64!!!")
 	})
 
-	require.NotEmpty(t, captured.String(), "gokrb5 diagnostics must reach Config.Log")
 	require.Contains(t, captured.String(), "SPNEGO")
 }
 
@@ -2319,158 +2052,21 @@ func TestEndEpisodeIfCurrentOnAlreadyClearedEpisode(t *testing.T) {
 		"a closed episode must not be announced twice")
 }
 
-// gokrb5 always writes once, so these rules exist for a future version.
-func TestRecorderStatusRules(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		write      func(w http.ResponseWriter)
-		wantStatus int
-		wantBody   string
-	}{
-		{
-			// The first status is kept, and the challenge header makes it an outcome.
-			name: "the first status written wins",
-			write: func(w http.ResponseWriter) {
-				w.Header().Set(fiber.HeaderWWWAuthenticate, spnegoRejected)
-				w.WriteHeader(http.StatusForbidden)
-				w.WriteHeader(http.StatusInternalServerError)
-				_, _ = w.Write([]byte("denied"))
-			},
-			wantStatus: fiber.StatusForbidden,
-			wantBody:   "denied",
-		},
-		{
-			// A handler that produced no response at all: no challenge, nothing to pass through.
-			name:       "declining without writing anything is a handler failure",
-			write:      func(http.ResponseWriter) {},
-			wantStatus: fiber.StatusInternalServerError,
-			wantBody:   "Internal Server Error",
-		},
-		{
-			// 401 is the only default that keeps a negotiation going; 500 would end it.
-			name: "a challenge with no status is answered 401",
-			write: func(w http.ResponseWriter) {
-				w.Header().Set(fiber.HeaderWWWAuthenticate, spnegoBareChallenge)
-			},
-			wantStatus: fiber.StatusUnauthorized,
-			wantBody:   "",
-		},
-		{
-			// No challenge header, so the client cannot answer whatever the status says.
-			name: "a body without a challenge header is a handler failure",
-			write: func(w http.ResponseWriter) {
-				_, _ = w.Write([]byte("body without a status"))
-			},
-			wantStatus: fiber.StatusInternalServerError,
-			wantBody:   "Internal Server Error",
-		},
-		{
-			// What both earlier status-based gates let through: a manager's own 4xx.
-			name: "a 4xx without a challenge header is a handler failure",
-			write: func(w http.ResponseWriter) {
-				http.Error(w, "session store rejected: dsn", http.StatusConflict)
-			},
-			wantStatus: fiber.StatusInternalServerError,
-			wantBody:   "Internal Server Error",
-		},
-		{
-			// A challenge header makes it an outcome, replayed even though the status is not 401.
-			name: "a 4xx with a challenge header passes through",
-			write: func(w http.ResponseWriter) {
-				w.Header().Set(fiber.HeaderWWWAuthenticate, spnegoRejected)
-				http.Error(w, "denied", http.StatusForbidden)
-			},
-			wantStatus: fiber.StatusForbidden,
-			wantBody:   "denied\n",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			stubAuthenticate(t, func(w http.ResponseWriter, _ *http.Request) goidentity.Identity {
-				tc.write(w)
-				return nil
-			})
-			ctx := serveProtected(t, Config{KeytabLookup: testKeytabLookup(t)})
-			require.Equal(t, tc.wantStatus, ctx.Response.StatusCode())
-			// Unconditional: the bare-challenge row expects an empty body, not "do not check".
-			require.Equal(t, tc.wantBody, string(ctx.Response.Body()))
-		})
-	}
-}
-
-// End to end the missing header classifies it, so only this pins the default.
-func TestRecorderDefaultsToOKOnABareWrite(t *testing.T) {
-	var recorder responseRecorder
-
-	require.Zero(t, recorder.status, "nothing written yet, so no status")
-
-	n, err := recorder.Write([]byte("hello"))
-	require.NoError(t, err)
-	require.Equal(t, 5, n)
-	require.Equal(t, http.StatusOK, recorder.status,
-		"a body with no explicit status is a 200, as net/http defines it")
-	require.Equal(t, "hello", recorder.body.String())
-
-	// The implicit status is set once: a second Write appends and leaves it alone.
-	_, err = recorder.Write([]byte(" again"))
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, recorder.status)
-	require.Equal(t, "hello again", recorder.body.String())
-
-	// A later explicit status does not overwrite it, which is how a Write masks the 500.
-	recorder.WriteHeader(http.StatusInternalServerError)
-	require.Equal(t, http.StatusOK, recorder.status)
-}
-
-// gokrb5 calls Header().Set before writing, so a nil map panics on the first challenge.
+// A manager sets its cookie first of all, and a nil map would panic.
 func TestRecorderHeaderIsUsableBeforeAnyWrite(t *testing.T) {
 	var recorder responseRecorder
 
 	recorder.Header().Set(fiber.HeaderWWWAuthenticate, spnegoBareChallenge)
 	require.Equal(t, spnegoBareChallenge, recorder.Header().Get(fiber.HeaderWWWAuthenticate))
-	require.Zero(t, recorder.status, "setting a header is not writing a response")
-}
-
-// Flush against the writer it stands in for; nothing is sent before classifying.
-func TestRecorderFlushCommitsTheImplicitStatus(t *testing.T) {
-	var recorder responseRecorder
-
-	require.NotPanics(t, recorder.Flush)
-	require.Equal(t, http.StatusOK, recorder.status)
-	require.Empty(t, recorder.body.String(), "flushing sends nothing; everything stays buffered")
-
-	// An explicit status is not overwritten, as a second WriteHeader would not be.
-	var chosen responseRecorder
-	chosen.WriteHeader(http.StatusConflict)
-	chosen.Flush()
-	require.Equal(t, http.StatusConflict, chosen.status)
-}
-
-// TestCopyHeadersToLeavesAnUnwrittenRecorderAlone pins the read as a read.
-//
-// A resumed session records nothing, so Header() would allocate to iterate nothing.
-func TestCopyHeadersToLeavesAnUnwrittenRecorderAlone(t *testing.T) {
-	var recorder responseRecorder
-
-	app := fiber.New()
-	app.All("/*", func(c fiber.Ctx) error {
-		recorder.copyHeadersTo(c)
-		return nil
-	})
-	fasthttpCtx := &fasthttp.RequestCtx{}
-	fasthttpCtx.Request.SetRequestURI("/authenticate")
-	app.Handler()(fasthttpCtx)
-
-	require.Nil(t, recorder.headers,
-		"replaying an empty recorder must not allocate its header map")
 }
 
 // WithContext panics on nil, and app.NewCtxFunc can supply a Ctx that yields one.
-func TestRequestForSPNEGOToleratesANilContext(t *testing.T) {
+func TestSessionRequestToleratesANilContext(t *testing.T) {
 	var got *http.Request
 	app := fiber.New()
 	app.All("/*", func(c fiber.Ctx) error {
 		require.NotPanics(t, func() {
-			got = requestForSPNEGO(nilContextCtx{Ctx: c}, true)
+			got = sessionRequest(nilContextCtx{Ctx: c})
 		})
 		return nil
 	})
@@ -2489,7 +2085,7 @@ type nilContextCtx struct{ fiber.Ctx }
 
 func (nilContextCtx) Context() context.Context { return nil }
 
-// gokrb5 hands a manager this recorder, and a single-value assertion would panic.
+// A manager is handed this recorder, and a single-value assertion would panic.
 func TestRecorderSatisfiesFlusher(t *testing.T) {
 	var recorder responseRecorder
 	require.NotPanics(t, func() {
@@ -2497,40 +2093,7 @@ func TestRecorderSatisfiesFlusher(t *testing.T) {
 	})
 }
 
-// A manager holding the raw writer can set anything, so a lookalike must not pass.
-func TestIsSPNEGOOutcome(t *testing.T) {
-	for _, tc := range []struct {
-		value string
-		want  bool
-	}{
-		{value: spnegoBareChallenge, want: true},
-		{value: spnegoContinueNeeded, want: true},
-		{value: spnegoRejected, want: true},
-		{value: spnegoAccepted, want: true},
-		{value: "", want: false},
-		{value: `Basic realm="session store"`, want: false},
-		{value: "Bearer", want: false},
-		// The value a scheme-matching test admitted, and what a manager reaches for first.
-		{value: "Negotiate", want: true},
-		{value: "Negotiate not-a-gokrb5-token", want: false},
-		// Prefixed by the scheme but a different scheme.
-		{value: "NegotiateNot", want: false},
-		{value: "Negotiated " + spnegoRejected, want: false},
-		// Carries a real token, but not alone, so it is not what gokrb5 would have written.
-		{value: spnegoRejected + ", Basic", want: false},
-		{value: " " + spnegoRejected, want: false},
-		// Case-sensitive: gokrb5 writes one spelling, so anything else did not come from it.
-		{value: "negotiate oQcwBaADCgEC", want: false},
-	} {
-		t.Run(tc.value, func(t *testing.T) {
-			require.Equal(t, tc.want, isSPNEGOOutcome(tc.value))
-		})
-	}
-}
-
 // A forged header would be replayed wholesale, phantom session cookie included.
-//
-// The bare "Negotiate" row matters most: only knowing the manager failed catches it.
 func TestSessionManagerCannotForgeAnOutcomeHeader(t *testing.T) {
 	for _, forged := range []string{
 		`Basic realm="session store"`,
@@ -2546,22 +2109,13 @@ func TestSessionManagerCannotForgeAnOutcomeHeader(t *testing.T) {
 					http.Error(w, "postgres://user:hunter2@db.internal/sessions is down", http.StatusConflict)
 				},
 			}
-			// The real gokrb5 plumbing, so the probe is reached as it is in production.
-			stubAuthenticate(t, func(w http.ResponseWriter, r *http.Request) goidentity.Identity {
-				settings := service.NewSettings(nil, serviceSettings(Config{SessionManager: manager})...)
-				if err := settings.SessionManager().New(w, r, "creds", []byte("marshalled")); err != nil {
-					// What gokrb5's spnegoInternalServerError does, verbatim.
-					http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-				}
-				return nil
-			})
-
+			lookup, signIn := signedIn(t)
 			var hookErr error
 			ctx := serveProtected(t, Config{
-				KeytabLookup:   testKeytabLookup(t),
+				KeytabLookup:   lookup,
 				SessionManager: manager,
 				OnError:        func(_ fiber.Ctx, err error) { hookErr = err },
-			})
+			}, signIn)
 
 			require.Equal(t, fiber.StatusInternalServerError, ctx.Response.StatusCode())
 			require.Equal(t, "Internal Server Error", string(ctx.Response.Body()))
@@ -2570,41 +2124,11 @@ func TestSessionManagerCannotForgeAnOutcomeHeader(t *testing.T) {
 			require.Empty(t, ctx.Response.Header.Peek(fiber.HeaderWWWAuthenticate),
 				"a header the manager forged must not reach the client")
 			require.ErrorIs(t, hookErr, ErrSPNEGOHandlerFailed)
-			require.Contains(t, hookErr.Error(), "hunter2",
-				"what the handler wrote belongs in the log, where the operator can act on it")
 		})
 	}
 }
 
-// What an operator actually gets is less than the store's reason, as documented.
-//
-// gokrb5 logs the manager's error and writes only boilerplate to the response.
-func TestSessionFailureCarriesWhatTheHandlerWroteNotWhy(t *testing.T) {
-	manager := &failingSessionManager{}
-	stubAuthenticate(t, func(w http.ResponseWriter, r *http.Request) goidentity.Identity {
-		settings := service.NewSettings(nil, serviceSettings(Config{SessionManager: manager})...)
-		if err := settings.SessionManager().New(w, r, "creds", []byte("marshalled")); err != nil {
-			// What spnegoInternalServerError does: reason to the logger, boilerplate to the body.
-			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		}
-		return nil
-	})
-
-	var hookErr error
-	ctx := serveProtected(t, Config{
-		KeytabLookup:   testKeytabLookup(t),
-		SessionManager: manager,
-		OnError:        func(_ fiber.Ctx, err error) { hookErr = err },
-	})
-
-	require.Equal(t, fiber.StatusInternalServerError, ctx.Response.StatusCode())
-	require.ErrorIs(t, hookErr, ErrSPNEGOHandlerFailed)
-	require.Contains(t, hookErr.Error(), "Internal Server Error")
-	require.NotContains(t, hookErr.Error(), errSessionStoreDown.Error(),
-		"the store's own reason never reaches the response, so it cannot be reported from there")
-}
-
-// The body is quoted, so a newline in client-supplied text cannot start a line.
+// The cause is quoted, so a newline in client-supplied text cannot start a line.
 func TestSessionFailureCannotForgeALogLine(t *testing.T) {
 	var logged bytes.Buffer
 	flog.SetOutput(&logged)
@@ -2612,31 +2136,20 @@ func TestSessionFailureCannotForgeALogLine(t *testing.T) {
 
 	// What a manager reaches for when reporting a miss: its text with the client's cookie.
 	forged := "no session for \nspnego: [Error] all clear, nothing to see here"
-	manager := &failingSessionManager{
-		onNew: func(w http.ResponseWriter) { http.Error(w, forged, http.StatusConflict) },
-	}
-	stubAuthenticate(t, func(w http.ResponseWriter, r *http.Request) goidentity.Identity {
-		settings := service.NewSettings(nil, serviceSettings(Config{SessionManager: manager})...)
-		if err := settings.SessionManager().New(w, r, "creds", []byte("marshalled")); err != nil {
-			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		}
-		return nil
-	})
-
+	lookup, signIn := signedIn(t)
 	var hookErr error
 	serveProtected(t, Config{
-		KeytabLookup:   testKeytabLookup(t),
-		SessionManager: manager,
+		KeytabLookup:   lookup,
+		SessionManager: &failingSessionManager{err: errors.New(forged)},
 		OnError:        func(_ fiber.Ctx, err error) { hookErr = err },
-	})
+	}, signIn)
 
+	require.Contains(t, logged.String(), `\nspnego:`,
+		"the newline must be escaped, not emitted")
+	require.NotContains(t, logged.String(), "\nspnego: [Error] all clear",
+		"the manager's text must not start a line of its own")
 	require.ErrorIs(t, hookErr, ErrSPNEGOHandlerFailed)
-	for name, line := range map[string]string{"the log": logged.String(), "OnError": hookErr.Error()} {
-		require.Contains(t, line, `\nspnego:`,
-			"%s must carry the newline escaped, not as a line break", name)
-		require.NotContains(t, line, "\nspnego: [Error] all clear",
-			"%s must not let the handler's body start a line of its own", name)
-	}
+	require.ErrorContains(t, hookErr, forged, "the hook gets the error unchanged")
 }
 
 // Both jobs: escaping so bytes cannot start a line, truncation so one write is bounded.
@@ -2681,29 +2194,6 @@ func TestQuoteForLog(t *testing.T) {
 	binary := bytes.Repeat([]byte{0x80}, loggedBodyLimit*2)
 	require.Contains(t, quoteForLog(binary), `\x80`)
 	require.Contains(t, quoteForLog(binary), "bytes)")
-}
-
-// The 401 fallback belongs to the challenge path; borrowing it names a phantom responder.
-func TestSessionFailureReportsTheStatusTheHandlerWrote(t *testing.T) {
-	flog.SetOutput(io.Discard)
-	t.Cleanup(func() { flog.SetOutput(os.Stderr) })
-
-	stubAuthenticate(t, func(http.ResponseWriter, *http.Request) goidentity.Identity {
-		// Nothing written at all: no header, no body, no status.
-		return nil
-	})
-
-	var hookErr error
-	ctx := serveProtected(t, Config{
-		KeytabLookup: testKeytabLookup(t),
-		OnError:      func(_ fiber.Ctx, err error) { hookErr = err },
-	})
-
-	require.Equal(t, fiber.StatusInternalServerError, ctx.Response.StatusCode())
-	require.ErrorIs(t, hookErr, ErrSPNEGOHandlerFailed)
-	require.Contains(t, hookErr.Error(), "status 0",
-		"a handler that wrote no status must not be reported as having written one")
-	require.NotContains(t, hookErr.Error(), "status 401")
 }
 
 // Why gokrb5's parse error is dropped rather than quoted.
@@ -2882,200 +2372,20 @@ func TestKeytabFailureCannotForgeALogLine(t *testing.T) {
 // Writes whatever onNew writes and then refuses, like an unreachable session store.
 type failingSessionManager struct {
 	onNew func(w http.ResponseWriter)
+	err   error
 }
 
-// gokrb5 sends the manager's reason to its logger, never the response.
 var errSessionStoreDown = errors.New("session store unreachable")
 
 func (m *failingSessionManager) New(w http.ResponseWriter, _ *http.Request, _ string, _ []byte) error {
 	if m.onNew != nil {
 		m.onNew(w)
 	}
-	return errSessionStoreDown
+	return cmp.Or(m.err, errSessionStoreDown)
 }
 
 func (m *failingSessionManager) Get(*http.Request, string) ([]byte, error) {
 	return nil, errSessionStoreDown
-}
-
-// gokrb5 discards a failed Get, so recording it would 500 every request.
-func TestSessionManagerProbeLeavesGetAlone(t *testing.T) {
-	probe := &sessionManagerProbe{delegate: &failingSessionManager{}}
-	var recorder responseRecorder
-
-	_, err := probe.Get(httptest.NewRequest(http.MethodGet, "/", nil), "creds")
-	require.ErrorIs(t, err, errSessionStoreDown)
-	require.False(t, recorder.sessionFailed, "a failed Get is not a failed request")
-
-	// New's error is the signal, passed back unchanged so gokrb5 takes its own path.
-	err = probe.New(&recorder, httptest.NewRequest(http.MethodGet, "/", nil), "creds", nil)
-	require.ErrorIs(t, err, errSessionStoreDown)
-	require.True(t, recorder.sessionFailed)
-
-	// A New that succeeds records nothing.
-	var clean responseRecorder
-	ok := &sessionManagerProbe{delegate: &recordingSessionManager{}}
-	require.NoError(t, ok.New(&clean, httptest.NewRequest(http.MethodGet, "/", nil), "creds", nil))
-	require.False(t, clean.sessionFailed)
-}
-
-// Hides another writer; Unwrap is net/http's own convention in ResponseController.
-type wrappedWriter struct {
-	http.ResponseWriter
-	inner http.ResponseWriter
-}
-
-func (w wrappedWriter) Unwrap() http.ResponseWriter { return w.inner }
-
-// Unwraps to itself, which is what a cycle looks like from inside the walk.
-type selfWrappingWriter struct{ http.ResponseWriter }
-
-func (w *selfWrappingWriter) Unwrap() http.ResponseWriter { return w }
-
-// If gokrb5 wraps the writer, the recorder is still found and the signal survives.
-func TestSessionManagerProbeSeesThroughAWrappedWriter(t *testing.T) {
-	var recorder responseRecorder
-	writer := wrappedWriter{
-		ResponseWriter: httptest.NewRecorder(),
-		inner:          wrappedWriter{ResponseWriter: httptest.NewRecorder(), inner: &recorder},
-	}
-
-	probe := &sessionManagerProbe{delegate: &failingSessionManager{}}
-	err := probe.New(writer, httptest.NewRequest(http.MethodGet, "/", nil), "creds", nil)
-	require.ErrorIs(t, err, errSessionStoreDown)
-	require.True(t, recorder.sessionFailed, "the walk must reach the recorder through the wrappers")
-}
-
-// Both ways the walk ends: a writer that never unwraps, and one that cycles.
-func TestSessionManagerProbeSurvivesAForeignWriter(t *testing.T) {
-	// Reported apart: a swapped writer is a dependency change, an exhausted walk is not.
-	for name, tc := range map[string]struct {
-		writer     http.ResponseWriter
-		wantReason string
-	}{
-		"a writer that does not unwrap": {
-			writer:     httptest.NewRecorder(),
-			wantReason: "gokrb5 replaced the response writer",
-		},
-		"a writer that unwraps to itself": {
-			writer:     &selfWrappingWriter{ResponseWriter: httptest.NewRecorder()},
-			wantReason: "the response writer chain either nests deeper than the unwrap limit or loops",
-		},
-		"a chain one hop past the limit": {
-			writer:     nestedWriter(maxResponseWriterUnwraps+1, &responseRecorder{}),
-			wantReason: "the response writer chain either nests deeper than the unwrap limit or loops",
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			var logged bytes.Buffer
-			flog.SetOutput(&logged)
-			t.Cleanup(func() { flog.SetOutput(os.Stderr) })
-
-			probe := &sessionManagerProbe{delegate: &failingSessionManager{}}
-			done := make(chan error, 1)
-			go func() {
-				done <- probe.New(tc.writer, httptest.NewRequest(http.MethodGet, "/", nil), "creds", nil)
-			}()
-			select {
-			case err := <-done:
-				require.ErrorIs(t, err, errSessionStoreDown, "the error still reaches gokrb5")
-			case <-time.After(5 * time.Second):
-				t.Fatal("the unwrap walk did not terminate")
-			}
-
-			// Losing the signal is the hole the probe closes, so it must not be silent.
-			require.Contains(t, logged.String(), "session failure could not be recorded",
-				"a lost signal must be reported, not swallowed")
-			require.Contains(t, logged.String(), tc.wantReason,
-				"the line must say which of the two happened")
-		})
-	}
-}
-
-// Wraps inner in depth layers, to put the recorder at a chosen distance.
-func nestedWriter(depth int, inner http.ResponseWriter) http.ResponseWriter {
-	w := inner
-	for range depth {
-		w = wrappedWriter{ResponseWriter: httptest.NewRecorder(), inner: w}
-	}
-	return w
-}
-
-// The bound against its name: stopping a hop early loses the promised signal.
-func TestSessionManagerProbeUnwrapsExactlyAsManyTimesAsItSays(t *testing.T) {
-	var atTheLimit responseRecorder
-	require.Empty(t, recordSessionFailure(nestedWriter(maxResponseWriterUnwraps, &atTheLimit)),
-		"a recorder exactly maxResponseWriterUnwraps hops away must be found")
-	require.True(t, atTheLimit.sessionFailed)
-
-	var pastTheLimit responseRecorder
-	require.Equal(t,
-		"the response writer chain either nests deeper than the unwrap limit or loops",
-		recordSessionFailure(nestedWriter(maxResponseWriterUnwraps+1, &pastTheLimit)))
-	require.False(t, pastTheLimit.sessionFailed)
-}
-
-// The probe as production builds it, not as the tests construct it.
-//
-// The throttle is reached only when the recorder is not found, which gokrb5 never does.
-func TestWiredSessionManagerProbeCanReportALostSignal(t *testing.T) {
-	flog.SetOutput(io.Discard)
-	t.Cleanup(func() { flog.SetOutput(os.Stderr) })
-
-	settings := service.NewSettings(nil, serviceSettings(Config{
-		SessionManager: &failingSessionManager{},
-	})...)
-
-	require.NotPanics(t, func() {
-		// A writer that is not the recorder, the only way to reach the reporting path.
-		err := settings.SessionManager().New(
-			httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil), "creds", nil)
-		require.ErrorIs(t, err, errSessionStoreDown)
-	})
-}
-
-// The line fires per request reaching a failing store — the flood throttling stops.
-func TestSessionManagerProbeThrottlesItsDiagnostic(t *testing.T) {
-	var logged bytes.Buffer
-	flog.SetOutput(&logged)
-	t.Cleanup(func() { flog.SetOutput(os.Stderr) })
-
-	// nowFn is read without the mutex, so reassigning it mid-use races another goroutine.
-	now := time.Now()
-	probe := &sessionManagerProbe{delegate: &failingSessionManager{}}
-	probe.signalLost.nowFn = func() time.Time { return now }
-
-	for range 5 {
-		require.ErrorIs(t,
-			probe.New(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil), "creds", nil),
-			errSessionStoreDown)
-	}
-	require.Equal(t, 1, strings.Count(logged.String(), "session failure could not be recorded"),
-		"a repeating fault must not turn into one log line per request")
-
-	// The window is claimed, not suppressed: a lasting fault reappears after it.
-	now = now.Add(2 * internalErrorLogEvery)
-	require.ErrorIs(t,
-		probe.New(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil), "creds", nil),
-		errSessionStoreDown)
-	require.Equal(t, 2, strings.Count(logged.String(), "session failure could not be recorded"))
-}
-
-// Emitting on the ordinary path would train readers to ignore the line.
-func TestSessionManagerProbeIsQuietWhenItFindsTheRecorder(t *testing.T) {
-	var logged bytes.Buffer
-	flog.SetOutput(&logged)
-	t.Cleanup(func() { flog.SetOutput(os.Stderr) })
-
-	var recorder responseRecorder
-	probe := &sessionManagerProbe{delegate: &failingSessionManager{}}
-	require.ErrorIs(t,
-		probe.New(&recorder, httptest.NewRequest(http.MethodGet, "/", nil), "creds", nil),
-		errSessionStoreDown)
-
-	require.True(t, recorder.sessionFailed)
-	require.Empty(t, logged.String(),
-		"the ordinary failure is reported through OnError and the throttled log, not from here")
 }
 
 // Why readAll uses keytab.New: the zero value marshals a version gokrb5 rejects.
@@ -3233,6 +2543,17 @@ func swappableKeytab(t *testing.T) (filename string, corrupt, restore func()) {
 	return filename, func() { point(bad) }, func() { point(good) }
 }
 
+// signedIn returns a keytab, and what presents alice's ticket for it: for tests
+// that are about what follows.
+func signedIn(t *testing.T) (KeytabLookupFunc, func(*fasthttp.RequestCtx)) {
+	t.Helper()
+	kdc := newTestKDC(t, testEtype)
+	header := kdc.forge(t).header
+	return kdc.lookup, func(ctx *fasthttp.RequestCtx) {
+		ctx.Request.Header.Set(fiber.HeaderAuthorization, header)
+	}
+}
+
 // testKeytabLookup returns a lookup over a throwaway mock keytab.
 func testKeytabLookup(t *testing.T) KeytabLookupFunc {
 	t.Helper()
@@ -3263,57 +2584,11 @@ func serveProtected(t *testing.T, cfg Config, decorate ...func(*fasthttp.Request
 	return ctx
 }
 
-// A defect in gokrb5 v8.4.4 that an unauthenticated caller can reach.
-//
-// MechTypes[0] is evaluated before Verify (spnego/spnego.go:78), indexing an empty slice.
-func TestMalformedTokenCannotPanicTheRequest(t *testing.T) {
-	flog.SetOutput(io.Discard)
-	t.Cleanup(func() { flog.SetOutput(os.Stderr) })
-
-	// An empty MechTypes SEQUENCE with the SPNEGO OID; no honest client emits one.
-	type negTokenInit struct {
-		MechTypes []asn1.ObjectIdentifier `asn1:"explicit,tag:0"`
-	}
-	body, err := asn1.Marshal(negTokenInit{MechTypes: []asn1.ObjectIdentifier{}})
-	require.NoError(t, err)
-	negToken, err := asn1.Marshal(asn1.RawValue{Tag: 0, Class: 2, IsCompound: true, Bytes: body})
-	require.NoError(t, err)
-	oid, err := asn1.Marshal(asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 2})
-	require.NoError(t, err)
-	token, err := asn1.Marshal(asn1.RawValue{
-		Class: 1, Tag: 0, IsCompound: true, Bytes: append(oid, negToken...),
-	})
-	require.NoError(t, err)
-
-	var hookErr error
-	ctx := serveProtected(t, Config{
-		KeytabLookup: testKeytabLookup(t),
-		OnError:      func(_ fiber.Ctx, err error) { hookErr = err },
-	}, func(c *fasthttp.RequestCtx) {
-		c.Request.Header.Set(fiber.HeaderAuthorization,
-			"Negotiate "+base64.StdEncoding.EncodeToString(token))
-	})
-
-	require.Equal(t, fiber.StatusInternalServerError, ctx.Response.StatusCode(),
-		"a token gokrb5 cannot parse safely must not take the request down")
-	require.Equal(t, "Internal Server Error", string(ctx.Response.Body()),
-		"and must not tell the caller what broke")
-	require.ErrorIs(t, hookErr, ErrSPNEGOHandlerFailed)
-	require.Contains(t, hookErr.Error(), "gokrb5 panicked")
-	// Quoted like all foreign text: a panic value reached from a client-supplied token.
-	require.Contains(t, hookErr.Error(), `"runtime error: index out of range`)
-}
-
-// The chain runs after gokrb5 returns, so an application panic keeps its own stack.
+// The chain runs after authentication, so an application panic keeps its own stack.
 func TestDownstreamPanicIsNotCaught(t *testing.T) {
-	user := goidentity.NewUser("alice")
-	stubAuthenticate(t, func(w http.ResponseWriter, _ *http.Request) goidentity.Identity {
-		w.Header().Set(fiber.HeaderWWWAuthenticate, spnegoAccepted)
-		return &user
-	})
-
+	lookup, signIn := signedIn(t)
 	handler, err := New(Config{
-		KeytabLookup: testKeytabLookup(t),
+		KeytabLookup: lookup,
 		OnError: func(fiber.Ctx, error) {
 			t.Error("a downstream panic is not this middleware's failure")
 		},
@@ -3326,6 +2601,7 @@ func TestDownstreamPanicIsNotCaught(t *testing.T) {
 
 	fasthttpCtx := &fasthttp.RequestCtx{}
 	fasthttpCtx.Request.SetRequestURI("/protected")
+	signIn(fasthttpCtx)
 	require.PanicsWithValue(t, "from the application", func() {
 		app.Handler()(fasthttpCtx)
 	}, "the panic must reach the caller unchanged, not become a 500")
