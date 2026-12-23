@@ -52,11 +52,12 @@ jobs:
       # job runs on Linux only. windows/amd64 covers the Windows variant and
       # js/wasm the !unix && !windows fallback; darwin is unix, but its
       # syscall.Stat_t field types differ from Linux's, so it needs its own
-      # target even though it compiles the same file.
+      # target even though it compiles the same file. linux/386 is for the
+      # decoders, which convert between integer sizes: an int has 32 bits there.
       - name: Vet other platforms
         working-directory: ./v3/spnego
         run: |
-          for target in windows/amd64 darwin/arm64 js/wasm; do
+          for target in windows/amd64 darwin/arm64 js/wasm linux/386; do
             GOOS="${target%/*}" GOARCH="${target#*/}" go vet ./...
           done
       - name: Run Test
@@ -82,7 +83,7 @@ jobs:
           go test -count=1 -covermode=atomic -coverprofile=cover.out ${packages}
           total=$(go tool cover -func=cover.out | awk '/^total:/ {print $3}' | tr -d '%')
           echo "total statement coverage: ${total}%"
-          if ! awk -v t="${total}" 'BEGIN { exit !(t + 0 >= 85) }'; then
-            echo "::error::coverage ${total}% is below the 85% floor"
+          if ! awk -v t="${total}" 'BEGIN { exit !(t + 0 >= 90) }'; then
+            echo "::error::coverage ${total}% is below the 90% floor"
             exit 1
           fi
