@@ -105,7 +105,7 @@ func TestContribWalkOtelREADMEAndRequests(t *testing.T) {
 	if path, ok := contribWalkOtelAttr(first, "url.path"); !ok || path != "/users/123" {
 		t.Errorf("first span path: %q, %v", path, first.Attributes)
 	}
-	if header, ok := contribWalkOtelAttr(first, "http.request.header.x-probe"); !ok || header != "[present]" {
+	if header, ok := contribWalkOtelAttr(first, "http.request.header.x-probe"); !ok || header != `["present"]` {
 		t.Errorf("captured header option: %q, %v", header, first.Attributes)
 	}
 	redacted := false

@@ -136,7 +136,7 @@ func TestContribWalkZapSkipAndConcurrent(t *testing.T) {
 
 func TestContribWalkZapJSONOutputSurvivesReuse(t *testing.T) {
 	var buf bytes.Buffer
-	core := zapcore.NewJSONCore(
+	core := zapcore.NewCore(
 		zapcore.NewJSONEncoder(zaplib.NewProductionEncoderConfig()),
 		zapcore.AddSync(&buf),
 		zaplib.InfoLevel,

@@ -101,7 +101,9 @@ func contribWalkWSClient(addr string, id int) error {
 	conn, resp, err := ws.DefaultDialer.Dial(url, headers)
 	if err != nil {
 		if resp != nil {
+			body, _ := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
+			return fmt.Errorf("dial: %w, status %d, headers %v, body %s", err, resp.StatusCode, resp.Header, body)
 		}
 		return err
 	}
@@ -138,7 +140,9 @@ func TestContribWalkWSConcurrentAndPanic(t *testing.T) {
 		t.Fatal(err)
 	}
 	serveErr := make(chan error, 1)
-	go func() { serveErr <- app.Server().Serve(listener) }()
+	go func() {
+		serveErr <- app.Listener(listener, fiber.ListenConfig{DisableStartupMessage: true})
+	}()
 	defer func() {
 		_ = app.Shutdown()
 		_ = listener.Close()

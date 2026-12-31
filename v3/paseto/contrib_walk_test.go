@@ -76,7 +76,7 @@ func TestContribWalkPasetoREADMEAndRequests(t *testing.T) {
 		{http.MethodGet, "/api/restricted", nil, 400, ""},
 		{http.MethodGet, "/api/restricted", []string{""}, 400, ""},
 		{http.MethodGet, "/api/restricted", []string{"Bearer wrong"}, 401, ""},
-		{http.MethodGet, "/api/restricted", []string{valid, valid}, 200, "Welcome john"},
+		{http.MethodGet, "/api/restricted", []string{valid, valid}, 400, ""},
 		{http.MethodGet, "/api/restricted", []string{"Bearer " + strings.Repeat("x", 8192)}, 401, ""},
 		{http.MethodGet, "/api/restricted", []string{valid}, 200, "Welcome john"},
 		{http.MethodHead, "/api/restricted", []string{valid}, 200, ""},

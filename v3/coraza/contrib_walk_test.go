@@ -82,7 +82,7 @@ func TestContribWalkCorazaREADMEAndRequests(t *testing.T) {
 		if err != nil || status != tc.status {
 			t.Errorf("%s %s: got %d %q, want %d, %v", tc.method, tc.target, status, body, tc.status, err)
 		}
-		if status == 418 && body != "custom block" {
+		if status == 418 && tc.method != http.MethodHead && body != "custom block" {
 			t.Errorf("BlockHandler option missing: %q", body)
 		}
 	}

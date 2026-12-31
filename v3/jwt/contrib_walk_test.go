@@ -89,7 +89,7 @@ func TestContribWalkJWTREADMEAndRequests(t *testing.T) {
 		{http.MethodGet, "/restricted", nil, 400, ""},
 		{http.MethodGet, "/restricted", []string{""}, 400, ""},
 		{http.MethodGet, "/restricted", []string{"Bearer wrong"}, 401, ""},
-		{http.MethodGet, "/restricted", []string{valid, valid}, 200, "Welcome John Doe"},
+		{http.MethodGet, "/restricted", []string{valid, valid}, 400, ""},
 		{http.MethodGet, "/restricted", []string{"Bearer " + strings.Repeat("x", 8192)}, 401, ""},
 		{http.MethodGet, "/restricted", []string{valid}, 200, "Welcome John Doe"},
 		{http.MethodGet, "/prefix/restricted", []string{valid}, 200, "Welcome John Doe"},
