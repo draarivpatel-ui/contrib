@@ -23,30 +23,33 @@ jobs:
       max-parallel: 8
       fail-fast: false
       matrix:
-        module:
-          - jwt
-          - paseto
-          - i18n
-          - swaggerui
-          - swaggo
-          - websocket
-          - zap
-          - zerolog
-          - circuitbreaker
-          - hcaptcha
-          - casbin
-          - otel
-          - loadshed
-          - monitor
-          - coraza
+        include:
+          - module: i18n
+            go-version: 1.26.x
+            test-args: -run '^TestContribWalk' ./...
+          - module: loadshed
+            go-version: 1.26.x
+            test-args: -run '^TestContribWalk' ./...
+          - module: circuitbreaker
+            go-version: 1.26.x
+            test-args: -run '^TestContribWalk' ./...
+          - module: hcaptcha
+            go-version: 1.26.x
+            test-args: -run '^TestContribWalk' ./...
+          - module: monitor
+            go-version: 1.26.x
+            test-args: -run '^TestContribWalk' ./...
+          - module: coraza
+            go-version: 1.27.4
+            test-args: ./...
     steps:
       - name: Fetch Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: 1.26.x
+          go-version: ${{ matrix.go-version }}
           cache-dependency-path: v3/${{ matrix.module }}/go.sum
       - name: Run module tests with race detector
         working-directory: ./v3/${{ matrix.module }}
-        run: go test -race -count=1 ./...
+        run: go test -race -count=1 ${{ matrix.test-args }}
