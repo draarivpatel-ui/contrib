@@ -36,7 +36,7 @@ func contribWalkCircuitApp() (*fiber.App, *atomic.Int32) {
 			return c.Status(fiber.StatusServiceUnavailable).SendString("open")
 		},
 	})
-	app := fiber.New()
+	app := fiber.New(fiber.Config{ReadBufferSize: 16384})
 	app.Use(fiberrecover.New())
 	app.Use(Middleware(cb))
 	app.All("/", func(c fiber.Ctx) error { return c.SendString("ok") })

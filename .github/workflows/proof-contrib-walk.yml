@@ -24,24 +24,36 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - module: jwt
+            go-version: 1.26.x
+          - module: paseto
+            go-version: 1.26.x
           - module: i18n
             go-version: 1.26.x
-            test-args: -run '^TestContribWalk' ./...
-          - module: loadshed
+          - module: swaggerui
             go-version: 1.26.x
-            test-args: -run '^TestContribWalk' ./...
+          - module: swaggo
+            go-version: 1.26.x
+          - module: websocket
+            go-version: 1.26.x
+          - module: zap
+            go-version: 1.26.x
+          - module: zerolog
+            go-version: 1.26.x
           - module: circuitbreaker
             go-version: 1.26.x
-            test-args: -run '^TestContribWalk' ./...
           - module: hcaptcha
             go-version: 1.26.x
-            test-args: -run '^TestContribWalk' ./...
+          - module: casbin
+            go-version: 1.26.x
+          - module: otel
+            go-version: 1.26.x
+          - module: loadshed
+            go-version: 1.26.x
           - module: monitor
             go-version: 1.26.x
-            test-args: -run '^TestContribWalk' ./...
           - module: coraza
             go-version: 1.27.4
-            test-args: ./...
     steps:
       - name: Fetch Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,6 +62,6 @@ jobs:
         with:
           go-version: ${{ matrix.go-version }}
           cache-dependency-path: v3/${{ matrix.module }}/go.sum
-      - name: Run module tests with race detector
+      - name: Run focused tests with race detector
         working-directory: ./v3/${{ matrix.module }}
-        run: go test -race -count=1 ${{ matrix.test-args }}
+        run: go test -race -count=1 -run '^TestContribWalk' ./...

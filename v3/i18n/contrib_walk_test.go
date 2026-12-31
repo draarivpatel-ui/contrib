@@ -31,7 +31,7 @@ func contribWalkI18nTranslator() *I18n {
 
 func contribWalkI18nApp() *fiber.App {
 	translator := contribWalkI18nTranslator()
-	app := fiber.New()
+	app := fiber.New(fiber.Config{ReadBufferSize: 16384})
 	register := func(router fiber.Router) {
 		router.Get("/", func(c fiber.Ctx) error {
 			message, err := translator.Localize(c, "welcome")
@@ -137,9 +137,9 @@ func TestContribWalkI18nConcurrent(t *testing.T) {
 }
 
 func TestContribWalkI18nDefaultLangCopiesRetainedValue(t *testing.T) {
-	app := fiber.New()
+	app := fiber.New(fiber.Config{ReadBufferSize: 16384})
 	var kept []string
-	app.Get("/:name", func(c fiber.Ctx) error {
+	app.Get("/", func(c fiber.Ctx) error {
 		kept = append(kept, defaultLangHandler(c, "en"))
 		return c.SendStatus(fiber.StatusOK)
 	})

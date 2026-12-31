@@ -16,14 +16,14 @@ import (
 )
 
 func contribWalkMonitorApp() *fiber.App {
-	app := fiber.New()
-	app.Use(fiberrecover.New())
+	app := fiber.New(fiber.Config{ReadBufferSize: 16384})
 	app.Use(New(Config{
-		Next:     func(c fiber.Ctx) bool { return c.Path() != "/metrics" },
-		APIOnly:  true,
-		Refresh:  time.Second,
+		Next:       func(c fiber.Ctx) bool { return c.Path() != "/metrics" },
+		APIOnly:    true,
+		Refresh:    time.Second,
 		CustomHead: "deprecated values stay inert",
 	}))
+	app.Use(fiberrecover.New())
 	app.All("/", func(c fiber.Ctx) error { return c.SendString("ok") })
 	app.Get("/error", func(c fiber.Ctx) error { return fiber.ErrInternalServerError })
 	app.Get("/panic", func(c fiber.Ctx) error { panic("contrib walk") })

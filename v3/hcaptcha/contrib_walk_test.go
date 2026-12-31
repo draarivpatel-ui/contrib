@@ -38,7 +38,7 @@ func TestContribWalkHCaptchaREADMEAndRequests(t *testing.T) {
 		mu.Lock()
 		verified = append(verified, token)
 		mu.Unlock()
-		w.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
+		w.Header().Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"success": r.Form.Get("secret") == "secret" && token == "good",
 		})
@@ -77,6 +77,10 @@ func TestContribWalkHCaptchaREADMEAndRequests(t *testing.T) {
 	}
 
 	mu.Lock()
+	if len(verified) == 0 {
+		mu.Unlock()
+		t.Fatal("verification server received no tokens")
+	}
 	first := verified[0]
 	mu.Unlock()
 	if first != "good" {
@@ -86,7 +90,7 @@ func TestContribWalkHCaptchaREADMEAndRequests(t *testing.T) {
 
 func TestContribWalkHCaptchaConcurrent(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
+		w.Header().Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
 		_, _ = io.WriteString(w, `{"success":true}`)
 	}))
 	defer server.Close()

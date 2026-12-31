@@ -28,7 +28,7 @@ func (c contribWalkCriteria) ShouldShed(metric float64) bool {
 }
 
 func contribWalkLoadshedApp(criteria LoadCriteria) *fiber.App {
-	app := fiber.New()
+	app := fiber.New(fiber.Config{ReadBufferSize: 16384})
 	app.Use(New(Config{
 		Criteria: criteria,
 		OnShed: func(c fiber.Ctx) error {
