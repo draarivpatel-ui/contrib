@@ -1,0 +1,52 @@
+name: "Proof contrib walk"
+
+on:
+  push:
+    branches:
+      - proof/contrib-walk-1
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: contrib-walk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GOWORK: off
+    strategy:
+      max-parallel: 8
+      fail-fast: false
+      matrix:
+        module:
+          - jwt
+          - paseto
+          - i18n
+          - swaggerui
+          - swaggo
+          - websocket
+          - zap
+          - zerolog
+          - circuitbreaker
+          - hcaptcha
+          - casbin
+          - otel
+          - loadshed
+          - monitor
+          - coraza
+    steps:
+      - name: Fetch Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: 1.26.x
+          cache-dependency-path: v3/${{ matrix.module }}/go.sum
+      - name: Run module tests with race detector
+        working-directory: ./v3/${{ matrix.module }}
+        run: go test -race -count=1 ./...
